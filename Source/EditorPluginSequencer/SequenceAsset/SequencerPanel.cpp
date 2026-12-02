@@ -3,8 +3,10 @@
 #include <Core/World/Component.h>
 #include <Core/World/GameObject.h>
 #include <EditorPluginSequencer/SequenceAsset/SequenceRenderEngineDlg.h>
+#include <EditorPluginSequencer/SequenceAsset/SequenceTrackTypes.h>
 #include <EditorPluginSequencer/SequenceAsset/SequencerPanel.h>
 #include <EditorUi/Surface.h>
+#include <GuiFoundation/EngineUi/EnginePrompt.h>
 #include <GuiFoundation/EngineUi/EngineUiControlStrip.h>
 #include <GuiFoundation/UIServices/DynamicStringEnum.h>
 #include <GuiFoundation/UIServices/UIServices.h>
@@ -23,6 +25,7 @@ namespace
     AddProperty,
     AddLane = 10,         ///< + plSequenceClipKind: a clip lane on the binding
     AddSequenceLane = 20, ///< + plSequenceClipKind: a sequence-level clip lane
+    AddEventLane = 30,    ///< the binding's Events lane
     CutToCamera = 100,    ///< + camera index
     AddTrigger = 1000,    ///< + trigger index
     AddClipHere = 2000,
@@ -30,7 +33,12 @@ namespace
     AddTrackMenu,
     Rebind,
     RemoveRow,
+    GameplayBlendIn = 3000,
+    GameplayBlendOut,
+    GameplayBlendCurve,
   };
+
+  constexpr const char* s_BlendCurves[] = {"Linear", "Ease In-Out", "Ease Out"};
 
   constexpr const char* s_Snaps[] = {"Frame", "Half Frame", "Free"};
 
@@ -426,6 +434,21 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
   if (row.IsCameraCutLane())
   {
     BuildCameraCutMenu(menu);
+
+    // The lane's two ends: easing in from the player's camera and back out to it. Drawn as the first
+    // cut's blend-in wedge and the last cut's blend-out wedge.
+    const plSequenceData* pData = m_pDocument->GetProperties();
+    auto seconds = [](plUInt64 uiTicks)
+    { return static_cast<double>(uiTicks) / static_cast<double>(plSequenceTicksPerSecond); };
+
+    menu.AddSeparator();
+    plStringBuilder sLabel;
+    sLabel.SetFormat("Blend In from Gameplay: {}s...", plArgF(seconds(pData->m_uiGameplayBlendInTicks), 2));
+    menu.AddAction(sLabel, MenuId::GameplayBlendIn);
+    sLabel.SetFormat("Blend Out to Gameplay: {}s...", plArgF(seconds(pData->m_uiGameplayBlendOutTicks), 2));
+    menu.AddAction(sLabel, MenuId::GameplayBlendOut);
+    sLabel.SetFormat("Gameplay Blend Curve: {}...", s_BlendCurves[plMath::Min<plUInt32>(pData->m_GameplayBlendCurve.GetValue(), 2)]);
+    menu.AddAction(sLabel, MenuId::GameplayBlendCurve);
   }
   else if (row.IsClipLane())
   {
@@ -513,6 +536,8 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
       RebindToSelection(row.m_ObjectGuid);
     else if (uiId == MenuId::RemoveRow)
       OnDeleteSelected();
+    else if (uiId == MenuId::GameplayBlendIn || uiId == MenuId::GameplayBlendOut || uiId == MenuId::GameplayBlendCurve)
+      EditGameplayBlend(uiId);
     else if (uiId == MenuId::AddTrackMenu)
     {
       plEditorUiMenu addMenu;
@@ -557,40 +582,193 @@ void plSequencerPanel::BuildCameraCutMenu(plEditorUiMenu& ref_menu)
 
 void plSequencerPanel::BuildAddTrackMenu(plEditorUiMenu& ref_menu, const plUuid& bindingGuid)
 {
-  auto addLanes = [&](plStringView sLabel, plUInt32 uiBase)
+  // Everything here comes from the track type list, grouped by where a type lives. A type that the
+  // sequence or binding can only have one of, and already has, is shown disabled with the reason.
+  auto hasLane = [&](const plDocumentObject* pOwner, plInt64 iLaneValue, plInt32 iClipKind) -> bool
   {
-    // Clip lanes are their own kind of row, one per clip type, so audio never shares a lane with animation.
-    auto& lanes = ref_menu.AddSubmenu(sLabel);
-    const char* szNames[] = {"Audio", "Animation", "Sub-Sequence"};
-    const plSequenceClipKind::Enum kinds[] = {plSequenceClipKind::AudioTrigger, plSequenceClipKind::AnimationClip, plSequenceClipKind::SubSequence};
-    for (plUInt32 i = 0; i < 3; ++i)
+    if (pOwner == nullptr)
+      return false;
+
+    for (plInt32 i = 0; i < pOwner->GetTypeAccessor().GetCount("ClipLanes"); ++i)
     {
-      auto& item = lanes.m_Children.ExpandAndGetRef();
-      item.m_sLabel = szNames[i];
-      item.m_uiId = uiBase + static_cast<plUInt32>(kinds[i]);
+      if (pOwner->GetTypeAccessor().GetValue("ClipLanes", i).ConvertTo<plInt64>() == iLaneValue)
+        return true;
+    }
+
+    if (iClipKind >= 0)
+    {
+      for (plInt32 i = 0; i < pOwner->GetTypeAccessor().GetCount("Clips"); ++i)
+      {
+        const plVariant guid = pOwner->GetTypeAccessor().GetValue("Clips", i);
+        const plDocumentObject* pClip = guid.IsA<plUuid>() ? m_pDocument->GetObjectManager()->GetObject(guid.Get<plUuid>()) : nullptr;
+        if (pClip != nullptr && pClip->GetTypeAccessor().GetValue("Kind").ConvertTo<plInt64>() == iClipKind)
+          return true;
+      }
+    }
+
+    return false;
+  };
+
+  auto addItem = [&](plEditorUiMenuItem& ref_parent, const plSequenceTrackType& type, plUInt32 uiId, bool bPresent, const char* szWhyNot)
+  {
+    auto& item = ref_parent.m_Children.ExpandAndGetRef();
+    item.m_sLabel = type.m_sName;
+    item.m_sIcon = type.m_sIcon;
+    item.m_sTooltip = type.m_sDescription;
+    item.m_uiId = uiId;
+    if (bPresent)
+    {
+      item.m_bEnabled = false;
+      item.m_sShortcut = szWhyNot;
     }
   };
 
-  // With nothing selected, the only thing that can be added is sequence-level: clips that play without being attached
-  // to anything in the scene - music, VO, stingers.
+  // sequence tracks: need nothing in the level
+  {
+    const plDocumentObject* pPropObj = m_pDocument->GetPropertyObject();
+    auto& sequence = ref_menu.AddSubmenu("Sequence Track");
+    sequence.m_sIcon = ":/AssetIcons/Sequence.svg";
+
+    for (const plSequenceTrackType& type : plSequenceTrackTypes::GetAll())
+    {
+      if (!type.CanLiveOn(plSequenceTrackFamily::Sequence))
+        continue;
+
+      if (type.m_Lane == plSequenceTrackLane::Clips)
+        addItem(sequence, type, MenuId::AddSequenceLane + type.m_iClipKind, hasLane(pPropObj, type.m_iClipKind, type.m_iClipKind), "added");
+      else
+        addItem(sequence, type, 0, true, "always shown"); // camera cuts and events are pinned to the top
+    }
+  }
+
   if (!bindingGuid.IsValid())
   {
-    addLanes("Sequence Clip Lane", MenuId::AddSequenceLane);
     ref_menu.AddSeparator();
-    ref_menu.AddAction("Select a binding to add tracks to it", 0).m_bEnabled = false;
+    ref_menu.AddAction("Select a binding to add object tracks", 0).m_bEnabled = false;
     return;
   }
 
-  // Transform channels are authored as whole values: one Position row over its X/Y/Z tracks.
-  ref_menu.AddAction("Position", MenuId::AddPosition).m_sIcon = plEditorUi::IconPath(plEditorUi::Icon::Move);
-  ref_menu.AddAction("Rotation", MenuId::AddRotation);
-  ref_menu.AddAction("Scale", MenuId::AddScale);
   ref_menu.AddSeparator();
 
-  // the reflection-driven picker: searchable, grouped by object and component, covering descendants
-  ref_menu.AddAction("Property...", MenuId::AddProperty).m_sIcon = plEditorUi::IconPath(plEditorUi::Icon::Search);
-  ref_menu.AddSeparator();
-  addLanes("Clip Lane", MenuId::AddLane);
+  // object tracks of the selected binding
+  const plDocumentObject* pBindingObj = m_pDocument->GetObjectManager()->GetObject(bindingGuid);
+
+  for (const plSequenceTrackType& type : plSequenceTrackTypes::GetAll())
+  {
+    if (!type.CanLiveOn(plSequenceTrackFamily::Object))
+      continue;
+
+    switch (type.m_Lane)
+    {
+      case plSequenceTrackLane::Transform:
+      {
+        // Transform channels are authored as whole values: one Position row over its X/Y/Z tracks.
+        auto& transform = ref_menu.AddSubmenu(type.m_sName);
+        transform.m_sIcon = type.m_sIcon;
+
+        const char* szChannels[] = {"Position", "Rotation", "Scale"};
+        const plUInt32 uiIds[] = {MenuId::AddPosition, MenuId::AddRotation, MenuId::AddScale};
+        for (plUInt32 i = 0; i < 3; ++i)
+        {
+          auto& item = transform.m_Children.ExpandAndGetRef();
+          item.m_sLabel = szChannels[i];
+          item.m_uiId = uiIds[i];
+        }
+        break;
+      }
+
+      case plSequenceTrackLane::Property:
+        // the reflection-driven picker: searchable, grouped by object and component, covering descendants; it lists
+        // colour properties too, which become colour tracks
+        ref_menu.AddAction("Property / Colour...", MenuId::AddProperty).m_sIcon = plEditorUi::IconPath(plEditorUi::Icon::Search);
+        break;
+
+      case plSequenceTrackLane::Color:
+        break; // reached through the property picker
+
+      case plSequenceTrackLane::Events:
+      {
+        auto& item = ref_menu.AddAction(type.m_sName, MenuId::AddEventLane);
+        item.m_sIcon = type.m_sIcon;
+        item.m_sTooltip = "Named keys sent to this object, so its own script handles them";
+        const plDocumentObject* pEvents = m_pDocument->GetBindingEventTrackObject(bindingGuid);
+        if (hasLane(pBindingObj, plSequenceEventLaneMarker, -1) || (pEvents != nullptr && pEvents->GetTypeAccessor().GetCount("ControlPoints") > 0))
+        {
+          item.m_bEnabled = false;
+          item.m_sShortcut = "added";
+        }
+        break;
+      }
+
+      case plSequenceTrackLane::Clips:
+      {
+        auto& item = ref_menu.AddAction(type.m_sName, MenuId::AddLane + type.m_iClipKind);
+        item.m_sIcon = type.m_sIcon;
+        item.m_sTooltip = type.m_sDescription;
+        if (hasLane(pBindingObj, type.m_iClipKind, type.m_iClipKind))
+        {
+          item.m_bEnabled = false;
+          item.m_sShortcut = "added";
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+}
+
+void plSequencerPanel::EditGameplayBlend(plUInt32 uiWhat)
+{
+  const plSequenceData* pData = m_pDocument->GetProperties();
+
+  plSetObjectPropertyCommand cmd;
+  cmd.m_Object = m_pDocument->GetPropertyObject()->GetGuid();
+
+  bool bOk = false;
+  if (uiWhat == MenuId::GameplayBlendCurve)
+  {
+    plHybridArray<plString, 3> curves;
+    for (const char* szCurve : s_BlendCurves)
+      curves.PushBack(szCurve);
+
+    const plString sPicked = plEnginePrompt::GetItem("Gameplay Blend Curve", "How the blends with the gameplay camera ease:", curves,
+      plMath::Min<plUInt32>(pData->m_GameplayBlendCurve.GetValue(), 2), false, &bOk);
+    if (!bOk)
+      return;
+
+    plInt64 iCurve = plSequenceBlendCurve::Default;
+    for (plUInt32 i = 0; i < curves.GetCount(); ++i)
+    {
+      if (curves[i] == sPicked)
+        iCurve = i;
+    }
+
+    cmd.m_sProperty = "GameplayBlendCurve";
+    cmd.m_NewValue = iCurve;
+  }
+  else
+  {
+    const bool bIn = uiWhat == MenuId::GameplayBlendIn;
+    const plUInt64 uiCurrent = bIn ? pData->m_uiGameplayBlendInTicks : pData->m_uiGameplayBlendOutTicks;
+    const double fSeconds = plEnginePrompt::GetDouble(bIn ? "Blend In from Gameplay" : "Blend Out to Gameplay",
+      bIn ? "Seconds to ease from the player's camera into the first cut (0 is a hard cut):"
+          : "Seconds at the end of the sequence to ease from the last cut back to the player's camera:",
+      static_cast<double>(uiCurrent) / static_cast<double>(plSequenceTicksPerSecond), 0.0, 30.0, 2, &bOk);
+    if (!bOk)
+      return;
+
+    cmd.m_sProperty = bIn ? "GameplayBlendInTicks" : "GameplayBlendOutTicks";
+    cmd.m_NewValue = static_cast<plUInt64>(plMath::Round(fSeconds * static_cast<double>(plSequenceTicksPerSecond)));
+  }
+
+  plCommandHistory* pHistory = m_pDocument->GetCommandHistory();
+  pHistory->StartTransaction("Gameplay Blend");
+  pHistory->AddCommand(cmd).AssertSuccess();
+  pHistory->FinishTransaction();
+
+  m_pTrackView->Refresh();
 }
 
 void plSequencerPanel::OnAddTrackPicked(plUInt32 uiId, const plUuid& bindingGuid, const plVec2& vPickerPosition)
@@ -613,10 +791,12 @@ void plSequencerPanel::OnAddTrackPicked(plUInt32 uiId, const plUuid& bindingGuid
       break;
   }
 
-  if (uiId >= MenuId::AddSequenceLane && uiId < MenuId::AddSequenceLane + 3)
+  if (uiId >= MenuId::AddSequenceLane && uiId < MenuId::AddSequenceLane + plSequenceClipKind::Count)
     m_pDocument->AddClipLane(m_pDocument->GetPropertyObject()->GetGuid(), static_cast<plSequenceClipKind::Enum>(uiId - MenuId::AddSequenceLane));
-  else if (uiId >= MenuId::AddLane && uiId < MenuId::AddLane + 3)
+  else if (uiId >= MenuId::AddLane && uiId < MenuId::AddLane + plSequenceClipKind::Count)
     m_pDocument->AddClipLane(bindingGuid, static_cast<plSequenceClipKind::Enum>(uiId - MenuId::AddLane));
+  else if (uiId == MenuId::AddEventLane)
+    m_pDocument->AddEventLane(bindingGuid);
 }
 
 void plSequencerPanel::CollectAnimatableProperties(const plDocumentObject* pObject, const plStringBuilder& sPathPrefix)

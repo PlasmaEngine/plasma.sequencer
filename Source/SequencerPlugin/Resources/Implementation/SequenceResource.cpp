@@ -8,6 +8,13 @@ PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceClipKind, 1)
   PL_ENUM_CONSTANT(plSequenceClipKind::AudioTrigger),
   PL_ENUM_CONSTANT(plSequenceClipKind::AnimationClip),
   PL_ENUM_CONSTANT(plSequenceClipKind::SubSequence),
+  PL_ENUM_CONSTANT(plSequenceClipKind::DialogueLine),
+PL_END_STATIC_REFLECTED_ENUM;
+
+PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceBlendCurve, 1)
+  PL_ENUM_CONSTANT(plSequenceBlendCurve::Linear),
+  PL_ENUM_CONSTANT(plSequenceBlendCurve::EaseInOut),
+  PL_ENUM_CONSTANT(plSequenceBlendCurve::EaseOut),
 PL_END_STATIC_REFLECTED_ENUM;
 
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceResource, 1, plRTTIDefaultAllocator<plSequenceResource>)
@@ -16,9 +23,170 @@ PL_END_DYNAMIC_REFLECTED_TYPE;
 PL_RESOURCE_IMPLEMENT_COMMON_CODE(plSequenceResource);
 // clang-format on
 
+void plSequenceEventDesc::ParseEventString(plStringView sEvent, plStringBuilder& out_sName, plStringBuilder& out_sParameter, bool& out_bFireIfSkipped)
+{
+  plStringBuilder s = sEvent;
+  s.Trim(" \t");
+
+  out_bFireIfSkipped = s.StartsWith("!");
+  if (out_bFireIfSkipped)
+    s.Shrink(1, 0);
+
+  out_sName.Clear();
+  out_sParameter.Clear();
+
+  if (const char* szColon = s.FindSubString(":"))
+  {
+    out_sName.SetSubString_FromTo(s.GetData(), szColon);
+    out_sParameter = szColon + 1;
+  }
+  else
+  {
+    out_sName = s;
+  }
+
+  out_sName.Trim(" \t");
+  out_sParameter.Trim(" \t");
+}
+
+void plSequenceEventDesc::MakeEventString(plStringView sName, plStringView sParameter, bool bFireIfSkipped, plStringBuilder& out_sEvent)
+{
+  out_sEvent.Clear();
+
+  if (bFireIfSkipped)
+    out_sEvent.Append("!");
+
+  out_sEvent.Append(sName);
+
+  if (!sParameter.IsEmpty())
+    out_sEvent.Append(":", sParameter);
+}
+
+float plSequenceBlendCurve::Apply(Enum curve, float fLerp)
+{
+  const float x = plMath::Clamp(fLerp, 0.0f, 1.0f);
+
+  switch (curve)
+  {
+    case Linear:
+      return x;
+    case EaseOut:
+      return 1.0f - (1.0f - x) * (1.0f - x);
+    case EaseInOut:
+    default:
+      // smoothstep: a linear camera move starts and stops with a visible jerk
+      return x * x * (3.0f - 2.0f * x);
+  }
+}
+
+namespace
+{
+  void SaveEvents(plStreamWriter& inout_stream, const plDynamicArray<plSequenceEventDesc>& events)
+  {
+    inout_stream << events.GetCount();
+    for (const plSequenceEventDesc& e : events)
+    {
+      inout_stream << e.m_sName;
+      inout_stream << e.m_sParameter;
+      inout_stream << e.m_uiTick;
+      inout_stream << e.m_bFireIfSkipped;
+    }
+  }
+
+  void LoadEvents(plStreamReader& inout_stream, plDynamicArray<plSequenceEventDesc>& out_events)
+  {
+    plUInt32 uiCount = 0;
+    inout_stream >> uiCount;
+    out_events.SetCount(uiCount);
+    for (plSequenceEventDesc& e : out_events)
+    {
+      inout_stream >> e.m_sName;
+      inout_stream >> e.m_sParameter;
+      inout_stream >> e.m_uiTick;
+      inout_stream >> e.m_bFireIfSkipped;
+    }
+  }
+
+  /// Resources before version 6 kept sequence events in a serialized plEventTrack. Its control
+  /// points are not reachable through its interface, so its stream format (version 1: the event
+  /// names, then time and name index per control point) is read here directly. Each name is parsed
+  /// like an editor event string, so a key that already used `Name:Parameter` keeps its parameter.
+  plResult LoadLegacyEventTrack(plStreamReader& inout_stream, plDynamicArray<plSequenceEventDesc>& out_events)
+  {
+    out_events.Clear();
+
+    plUInt8 uiVersion = 0;
+    inout_stream >> uiVersion;
+    if (uiVersion != 1)
+    {
+      plLog::Error("Sequence resource: unsupported legacy event track version {0}", uiVersion);
+      return PL_FAILURE;
+    }
+
+    plUInt32 uiNameCount = 0;
+    inout_stream >> uiNameCount;
+
+    plDynamicArray<plString> names;
+    names.SetCount(uiNameCount);
+    for (plString& sName : names)
+      inout_stream >> sName;
+
+    plUInt32 uiPointCount = 0;
+    inout_stream >> uiPointCount;
+
+    for (plUInt32 i = 0; i < uiPointCount; ++i)
+    {
+      plTime time;
+      plUInt32 uiEvent = 0;
+      inout_stream >> time;
+      inout_stream >> uiEvent;
+
+      if (uiEvent >= names.GetCount())
+        continue;
+
+      plStringBuilder sName, sParameter;
+      bool bFireIfSkipped = false;
+      plSequenceEventDesc::ParseEventString(names[uiEvent], sName, sParameter, bFireIfSkipped);
+
+      plSequenceEventDesc& e = out_events.ExpandAndGetRef();
+      e.m_sName.Assign(sName);
+      e.m_sParameter = sParameter;
+      e.m_bFireIfSkipped = bFireIfSkipped;
+      e.m_uiTick = (plUInt64)plMath::Max(0.0, time.GetSeconds() * (double)plSequenceTicksPerSecond + 0.5);
+    }
+
+    out_events.Sort([](const plSequenceEventDesc& lhs, const plSequenceEventDesc& rhs) -> bool
+      { return lhs.m_uiTick < rhs.m_uiTick; });
+
+    return PL_SUCCESS;
+  }
+
+  void SaveClipExtras(plStreamWriter& inout_stream, const plDynamicArray<plSequenceClipDesc>& clips)
+  {
+    for (const plSequenceClipDesc& clip : clips)
+    {
+      inout_stream << clip.m_uiTrimStartTicks;
+      inout_stream << clip.m_sSpeaker;
+      inout_stream << clip.m_sText;
+      inout_stream << clip.m_sVoice;
+    }
+  }
+
+  void LoadClipExtras(plStreamReader& inout_stream, plDynamicArray<plSequenceClipDesc>& inout_clips)
+  {
+    for (plSequenceClipDesc& clip : inout_clips)
+    {
+      inout_stream >> clip.m_uiTrimStartTicks;
+      inout_stream >> clip.m_sSpeaker;
+      inout_stream >> clip.m_sText;
+      inout_stream >> clip.m_sVoice;
+    }
+  }
+} // namespace
+
 void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
 {
-  constexpr plUInt8 uiVersion = 5;
+  constexpr plUInt8 uiVersion = 6;
   inout_stream << uiVersion;
 
   inout_stream << m_uiFramesPerSecond;
@@ -27,6 +195,8 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
   // Version 2: bindings with float/color tracks + the sequence event track.
   // Version 3+: camera cuts, clip tracks (see Documentation/Sequencer/Plan.html §4).
   // Version 5: camera cut blend-in.
+  // Version 6: typed events (sequence and per binding) replace the event track, clip trim and
+  // dialogue fields, gameplay camera blend. Appended after the version 5 data.
   inout_stream << m_Bindings.GetCount();
   for (const plSequenceBindingDesc& binding : m_Bindings)
   {
@@ -43,8 +213,6 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
       track.m_ColorGradient.Save(inout_stream);
     }
   }
-
-  m_EventTrack.Save(inout_stream);
 
   // version 3: camera cuts
   inout_stream << m_CameraCuts.GetCount();
@@ -78,6 +246,20 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
   }
 
   saveClips(m_Clips);
+
+  // version 6
+  for (const plSequenceBindingDesc& binding : m_Bindings)
+  {
+    SaveClipExtras(inout_stream, binding.m_Clips);
+    SaveEvents(inout_stream, binding.m_Events);
+  }
+
+  SaveClipExtras(inout_stream, m_Clips);
+  SaveEvents(inout_stream, m_Events);
+
+  inout_stream << m_uiGameplayBlendInTicks;
+  inout_stream << m_uiGameplayBlendOutTicks;
+  inout_stream << m_GameplayBlendCurve;
 }
 
 plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
@@ -85,7 +267,7 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
   plUInt8 uiVersion = 0;
   inout_stream >> uiVersion;
 
-  if (uiVersion < 1 || uiVersion > 5)
+  if (uiVersion < 1 || uiVersion > 6)
   {
     plLog::Error("Unsupported plSequenceResourceDescriptor version {0}", uiVersion);
     return PL_FAILURE;
@@ -95,8 +277,12 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
   inout_stream >> m_uiDurationTicks;
 
   m_Bindings.Clear();
+  m_Clips.Clear();
   m_CameraCuts.Clear();
-  m_EventTrack.Clear();
+  m_Events.Clear();
+  m_uiGameplayBlendInTicks = 0;
+  m_uiGameplayBlendOutTicks = 0;
+  m_GameplayBlendCurve = plSequenceBlendCurve::Default;
 
   if (uiVersion >= 2)
   {
@@ -125,7 +311,10 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
       }
     }
 
-    m_EventTrack.Load(inout_stream);
+    if (uiVersion < 6)
+    {
+      PL_SUCCEED_OR_RETURN(LoadLegacyEventTrack(inout_stream, m_Events));
+    }
   }
 
   if (uiVersion >= 3)
@@ -173,6 +362,22 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
     }
 
     loadClips(m_Clips);
+  }
+
+  if (uiVersion >= 6)
+  {
+    for (plSequenceBindingDesc& binding : m_Bindings)
+    {
+      LoadClipExtras(inout_stream, binding.m_Clips);
+      LoadEvents(inout_stream, binding.m_Events);
+    }
+
+    LoadClipExtras(inout_stream, m_Clips);
+    LoadEvents(inout_stream, m_Events);
+
+    inout_stream >> m_uiGameplayBlendInTicks;
+    inout_stream >> m_uiGameplayBlendOutTicks;
+    inout_stream >> m_GameplayBlendCurve;
   }
 
   return PL_SUCCESS;

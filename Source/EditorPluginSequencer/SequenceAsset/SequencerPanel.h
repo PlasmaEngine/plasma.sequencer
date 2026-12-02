@@ -80,6 +80,9 @@ private:
   /// Lists the context scene's cameras under ref_item, adding a cut at the playhead for whichever is chosen.
   void BuildCameraCutMenu(plEditorUiMenu& ref_menu);
 
+  /// Asks for one of the gameplay camera blend settings (in, out or curve) and sets it, undoable.
+  void EditGameplayBlend(plUInt32 uiWhat);
+
   /// Points a binding at whatever is selected in the scenegraph, keeping its tracks and clips.
   void RebindToSelection(const plUuid& bindingGuid);
 

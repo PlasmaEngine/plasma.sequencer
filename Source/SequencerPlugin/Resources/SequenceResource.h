@@ -35,8 +35,10 @@ struct PL_SEQUENCER_DLL plSequenceClipKind
   {
     AudioTrigger,  ///< fires an audio trigger by name on the bound object's plAudioTriggerComponent
     AnimationClip, ///< plays a skeletal animation on the bound object
-    SubSequence,   ///< plays another sequence asset
+    SubSequence,   ///< plays another sequence asset, driven by this sequence's clock
+    DialogueLine,  ///< a spoken line: optional voice trigger plus a subtitle
 
+    Count,
     Default = AudioTrigger,
   };
 };
@@ -46,11 +48,12 @@ PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceClipKind);
 /// \brief A span on a clip track: something that starts, runs for a while, and stops.
 ///
 /// The payload is deliberately a string rather than a typed reference, because what it names
-/// depends on the kind - an audio trigger name, an animation clip asset, a nested sequence.
+/// depends on the kind - an audio trigger name, an animation clip asset, a nested sequence, the
+/// text key of a dialogue line.
 struct PL_SEQUENCER_DLL plSequenceClipDesc
 {
   plEnum<plSequenceClipKind> m_Kind;
-  plString m_sPayload;    ///< trigger name / asset reference, per kind
+  plString m_sPayload;    ///< trigger name / asset reference / text key, per kind
   plString m_sStopPayload; ///< audio only: explicit stop trigger, empty to stop the play trigger
   plUInt64 m_uiStartTick = 0;
   plUInt64 m_uiDurationTicks = 0;
@@ -58,8 +61,52 @@ struct PL_SEQUENCER_DLL plSequenceClipDesc
   plUInt64 m_uiBlendInTicks = 0;
   plUInt64 m_uiBlendOutTicks = 0;
 
+  // Version 6 additions, appended so the members above keep their layout.
+  plUInt64 m_uiTrimStartTicks = 0; ///< sub-sequence: where in the child the clip starts playing
+  plString m_sSpeaker;             ///< dialogue: who speaks the line
+  plString m_sText;                ///< dialogue: fallback text, shown when the text key has no translation
+  plString m_sVoice;               ///< dialogue: audio trigger of the voice line, may be empty
+
   plUInt64 GetEndTick() const { return m_uiStartTick + m_uiDurationTicks; }
 };
+
+/// \brief One key on an event track: a name, an optional parameter and the tick it fires at.
+///
+/// The editor stores an event key as one string, which is also what this parses:
+/// `Name`, `Name:Parameter`, and a leading `!` for keys that fire even when a seek jumps over them.
+struct PL_SEQUENCER_DLL plSequenceEventDesc
+{
+  plHashedString m_sName;
+  plString m_sParameter;
+  plUInt64 m_uiTick = 0;
+  bool m_bFireIfSkipped = false;
+
+  /// \brief Splits the editor's event string into name, parameter and the fire-if-skipped flag.
+  static void ParseEventString(plStringView sEvent, plStringBuilder& out_sName, plStringBuilder& out_sParameter, bool& out_bFireIfSkipped);
+
+  /// \brief The inverse of ParseEventString.
+  static void MakeEventString(plStringView sName, plStringView sParameter, bool bFireIfSkipped, plStringBuilder& out_sEvent);
+};
+
+/// \brief How a blend between two camera poses eases.
+struct PL_SEQUENCER_DLL plSequenceBlendCurve
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Linear,
+    EaseInOut,
+    EaseOut,
+
+    Default = EaseInOut,
+  };
+
+  /// \brief Maps a 0..1 blend fraction through the curve.
+  static float Apply(Enum curve, float fLerp);
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceBlendCurve);
 
 /// \brief One compiled binding: a scene object (found by named-object search from the player's
 /// root) and the tracks and clips that drive it.
@@ -70,6 +117,9 @@ struct PL_SEQUENCER_DLL plSequenceBindingDesc
 
   plDynamicArray<plSequenceTrackDesc> m_Tracks;
   plDynamicArray<plSequenceClipDesc> m_Clips; ///< sorted by start tick
+
+  /// Events sent to the bound object itself, so the object's own script handles them. Sorted by tick.
+  plDynamicArray<plSequenceEventDesc> m_Events;
 };
 
 /// \brief One camera cut: from this tick until the next cut (or the end), this camera is the view.
@@ -91,12 +141,22 @@ struct PL_SEQUENCER_DLL plSequenceResourceDescriptor
 
   plDynamicArray<plSequenceBindingDesc> m_Bindings;
 
-  /// Clips not attached to any scene object - music, VO, stingers. They play on the player
-  /// component's own object, so a cutscene can carry audio the level knows nothing about.
+  /// Clips not attached to any scene object - music, VO, stingers, dialogue. They play on the
+  /// player component's own object, so a cutscene can carry audio the level knows nothing about.
   plDynamicArray<plSequenceClipDesc> m_Clips;
 
   plDynamicArray<plSequenceCameraCutDesc> m_CameraCuts; ///< sorted by start tick
-  plEventTrack m_EventTrack;
+
+  /// Sequence-level events, sent from the player's own object. Sorted by tick. Resources older than
+  /// version 6 stored a plEventTrack; Load converts it into these.
+  plDynamicArray<plSequenceEventDesc> m_Events;
+
+  /// Blend from the camera that was the main view when playback started into the first cut.
+  plUInt64 m_uiGameplayBlendInTicks = 0;
+
+  /// Blend from the last cut back to that camera's live pose, over the end of the sequence.
+  plUInt64 m_uiGameplayBlendOutTicks = 0;
+  plEnum<plSequenceBlendCurve> m_GameplayBlendCurve;
 
   plTime GetDuration() const { return plTime::MakeFromSeconds((double)m_uiDurationTicks / (double)plSequenceTicksPerSecond); }
 

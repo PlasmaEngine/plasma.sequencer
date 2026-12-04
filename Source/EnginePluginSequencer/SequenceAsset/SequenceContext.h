@@ -83,6 +83,15 @@ private:
   /// Host for sequence-level clips, which have no bound object. Created on first use.
   plGameObjectHandle m_hPreviewAudioObject;
 
+  /// The dialogue line at the playhead, drawn over the viewport. Empty when none is up.
+  plString m_sSubtitlePreview;
+  plUInt64 m_uiSubtitleFrame = plMath::MaxValue<plUInt64>(); ///< render frame the line was last queued for
+
+  /// The camera the thumbnail view last rendered from, and how many more frames the capture waits after
+  /// it jumped somewhere else. See UpdateThumbnailViewContext.
+  plTransform m_LastThumbnailCameraTransform = plTransform::MakeIdentity();
+  plUInt32 m_uiThumbnailSettleFrames = 0;
+  static constexpr plUInt32 ThumbnailSettleFrames = 12;
   /// Where the next thumbnail is rendered from, set by a config message just before the request.
   /// A transform rather than an object: inside a camera-cut blend the view is a mix of two cameras
   /// and sits at neither of them, so the editor resolves it and sends the result.

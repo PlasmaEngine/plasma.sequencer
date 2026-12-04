@@ -42,12 +42,30 @@ public:
   plUInt64 m_uiBlendInTicks = 0;
   plUInt64 m_uiBlendOutTicks = 0;
 
+  // Fields only some kinds use. They live on the base so the runtime descriptor is filled the same
+  // way for every clip; each derived type reflects the ones that mean something for it.
+  plUInt64 m_uiTrimStartTicks = 0; ///< sub-sequence: where in the shot the clip starts
+  plString m_sSpeaker;             ///< dialogue: who speaks
+  plString m_sText;                ///< dialogue: fallback text when the text key has no translation
+  plString m_sVoice;               ///< dialogue: voice line trigger
+  bool m_bHoldForVoice = true;     ///< dialogue: the clip takes the voice line's length (editor only)
+
   // The payloads are reflected by the derived types, not here, so each kind can name them for what
   // they are and carry the right editing attribute - a trigger dropdown is wrong for a sub-sequence.
   const char* GetPayload() const { return m_sPayload; }
   void SetPayload(const char* szValue) { m_sPayload = szValue; }
   const char* GetStopPayload() const { return m_sStopPayload; }
   void SetStopPayload(const char* szValue) { m_sStopPayload = szValue; }
+  const char* GetVoice() const { return m_sVoice; }
+  void SetVoice(const char* szValue) { m_sVoice = szValue; }
+  const char* GetSpeaker() const { return m_sSpeaker; }
+  void SetSpeaker(const char* szValue) { m_sSpeaker = szValue; }
+  const char* GetText() const { return m_sText; }
+  void SetText(const char* szValue) { m_sText = szValue; }
+  bool GetHoldForVoice() const { return m_bHoldForVoice; }
+  void SetHoldForVoice(bool bValue) { m_bHoldForVoice = bValue; }
+  plUInt64 GetTrimStartTicks() const { return m_uiTrimStartTicks; }
+  void SetTrimStartTicks(plUInt64 uiValue) { m_uiTrimStartTicks = uiValue; }
 };
 
 /// \brief A clip that fires an audio trigger.
@@ -81,6 +99,25 @@ public:
   plSequenceSubSequenceClip() { m_Kind = plSequenceClipKind::SubSequence; }
 };
 
+/// \brief One spoken line: a speaker, a text key with fallback text, and an optional voice line.
+///
+/// The text key goes through the project's translations at runtime; the fallback text is shown when
+/// it has none, so a line reads correctly before localisation exists.
+class plSequenceDialogueClip : public plSequenceClip
+{
+  PL_ADD_DYNAMIC_REFLECTION(plSequenceDialogueClip, plSequenceClip);
+
+public:
+  plSequenceDialogueClip()
+  {
+    m_Kind = plSequenceClipKind::DialogueLine;
+    m_uiDurationTicks = 2 * plSequenceTicksPerSecond; // a line is rarely shorter than this
+  }
+};
+
+/// \brief Characters per second above which a subtitle is too fast to read comfortably.
+inline constexpr double plSequenceMaxReadingSpeed = 17.0;
+
 /// \brief The concrete clip type for a kind, which is what carries the right payload editor.
 const plRTTI* plSequenceClipTypeForKind(plSequenceClipKind::Enum kind);
 
@@ -105,8 +142,16 @@ public:
   /// Which clip lanes the outliner shows, so an empty lane can be added before its first clip.
   /// Editorial only - the runtime reads m_Clips and does not care which lane a clip was drawn on.
   /// Held as raw plSequenceClipKind values: an array of plEnum is not reflectable.
+  /// plSequenceEventLaneMarker in this list shows the binding's Events lane.
   plDynamicArray<plUInt8> m_ClipLanes;
+
+  /// Events sent to the bound object itself. Each key's name is an event string, see
+  /// plSequenceEventDesc::ParseEventString.
+  plEventTrackData m_EventTrack;
 };
+
+/// \brief Value in a ClipLanes list that stands for the Events lane rather than a clip kind.
+inline constexpr plUInt8 plSequenceEventLaneMarker = 100;
 
 /// \brief One camera cut: from this tick until the next cut, this camera is the view.
 class plSequenceCameraCut : public plReflectedClass
@@ -169,7 +214,13 @@ public:
   /// Named time anchors on the ruler. Editorial only, like the clip lanes.
   plDynamicArray<plSequenceMarker*> m_Markers;
 
+  /// Sequence-level events. Each key's name is an event string, see plSequenceEventDesc::ParseEventString.
   plEventTrackData m_EventTrack;
+
+  /// Blend from the player's camera into the first cut, and from the last cut back to it.
+  plUInt64 m_uiGameplayBlendInTicks = 0;
+  plUInt64 m_uiGameplayBlendOutTicks = 0;
+  plEnum<plSequenceBlendCurve> m_GameplayBlendCurve;
 };
 
 class plSequenceAssetDocument;
@@ -317,6 +368,19 @@ public:
   /// \brief The sequence-level event track's document object, which the event dock edits.
   const plDocumentObject* GetEventTrackObject() const;
   plUuid InsertEventTrackCpAt(plInt64 iTickX, const char* szValue);
+
+  /// \brief Adds an event key to any event track - the sequence's, or a binding's.
+  plUuid InsertEventTrackCpAt(const plUuid& eventTrackGuid, plInt64 iTickX, const char* szValue);
+
+  /// \brief A binding's own event track object, whose keys are sent to the bound object.
+  const plDocumentObject* GetBindingEventTrackObject(const plUuid& bindingGuid) const;
+
+  /// \brief Shows a binding's Events lane before it has its first key.
+  void AddEventLane(const plUuid& bindingGuid);
+
+  /// \brief Sends the dialogue line at the playhead to the engine process, which draws it over the
+  /// viewport the way the game's default subtitle does. Sent only when the line changes.
+  void SendSubtitlePreview();
 
   // Colour tracks are driven by a gradient rather than a curve, so each channel has its own
   // control points. Find returns an invalid guid when nothing sits exactly on that tick.
@@ -499,4 +563,6 @@ private:
   bool m_bPilotCamera = true;
   mutable plString m_sLastPilotFailure; ///< so a per-frame failure is reported once, not every frame
   plTime m_LastFrameTime;
+
+  plString m_sLastSubtitlePreview; ///< what the engine process was last told to draw
 };

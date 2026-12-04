@@ -1,11 +1,14 @@
 #include <SequencerPlugin/SequencerPluginPCH.h>
 
+#include <AudioSystem/Components/AudioTriggerComponent.h>
 #include <Core/WorldSerializer/WorldReader.h>
 #include <Core/WorldSerializer/WorldWriter.h>
 #include <Foundation/Reflection/ReflectionUtils.h>
-#include <AudioSystem/Components/AudioTriggerComponent.h>
+#include <Foundation/Strings/TranslationLookup.h>
 #include <GameEngine/Animation/Skeletal/SimpleAnimationComponent.h>
 #include <RendererCore/Components/CameraComponent.h>
+#include <RendererCore/Debug/DebugRenderer.h>
+#include <RendererCore/RenderWorld/RenderWorld.h>
 #include <SequencerPlugin/Components/SequencePlayerComponent.h>
 
 // clang-format off
@@ -13,7 +16,36 @@ PL_IMPLEMENT_MESSAGE_TYPE(plMsgSequenceFinished);
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plMsgSequenceFinished, 1, plRTTIDefaultAllocator<plMsgSequenceFinished>)
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
-PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 2, plComponentMode::Static)
+PL_IMPLEMENT_MESSAGE_TYPE(plMsgSequenceEvent);
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plMsgSequenceEvent, 1, plRTTIDefaultAllocator<plMsgSequenceEvent>)
+{
+  PL_BEGIN_PROPERTIES
+  {
+    PL_ACCESSOR_PROPERTY("Event", GetEvent, SetEvent),
+    PL_MEMBER_PROPERTY("Parameter", m_sParameter),
+    PL_MEMBER_PROPERTY("Time", m_Time),
+    PL_MEMBER_PROPERTY("Skipped", m_bSkipped),
+  }
+  PL_END_PROPERTIES;
+}
+PL_END_DYNAMIC_REFLECTED_TYPE;
+
+PL_IMPLEMENT_MESSAGE_TYPE(plMsgSequenceSubtitle);
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plMsgSequenceSubtitle, 1, plRTTIDefaultAllocator<plMsgSequenceSubtitle>)
+{
+  PL_BEGIN_PROPERTIES
+  {
+    PL_MEMBER_PROPERTY("Show", m_bShow),
+    PL_MEMBER_PROPERTY("Speaker", m_sSpeaker),
+    PL_MEMBER_PROPERTY("Text", m_sText),
+    PL_MEMBER_PROPERTY("TextKey", m_sTextKey),
+    PL_MEMBER_PROPERTY("Duration", m_Duration),
+  }
+  PL_END_PROPERTIES;
+}
+PL_END_DYNAMIC_REFLECTED_TYPE;
+
+PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 3, plComponentMode::Static)
 {
   PL_BEGIN_PROPERTIES
   {
@@ -21,6 +53,7 @@ PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 2, plComponentMode::Static)
     PL_MEMBER_PROPERTY("PlayOnStart", m_bPlayOnStart),
     PL_MEMBER_PROPERTY("Loop", m_bLoop),
     PL_MEMBER_PROPERTY("Speed", m_fSpeed)->AddAttributes(new plDefaultValueAttribute(1.0f)),
+    PL_MEMBER_PROPERTY("ShowSubtitles", m_bShowSubtitles)->AddAttributes(new plDefaultValueAttribute(true)),
   }
   PL_END_PROPERTIES;
   PL_BEGIN_ATTRIBUTES
@@ -32,6 +65,8 @@ PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 2, plComponentMode::Static)
   {
     PL_MESSAGE_SENDER(m_SequenceFinishedMsgSender),
     PL_MESSAGE_SENDER(m_EventTrackMsgSender),
+    PL_MESSAGE_SENDER(m_SequenceEventMsgSender),
+    PL_MESSAGE_SENDER(m_SubtitleMsgSender),
   }
   PL_END_MESSAGESENDERS;
   PL_BEGIN_FUNCTIONS
@@ -39,11 +74,35 @@ PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 2, plComponentMode::Static)
     PL_SCRIPT_FUNCTION_PROPERTY(Play),
     PL_SCRIPT_FUNCTION_PROPERTY(Pause),
     PL_SCRIPT_FUNCTION_PROPERTY(Stop),
+    PL_SCRIPT_FUNCTION_PROPERTY(Skip),
   }
   PL_END_FUNCTIONS;
 }
 PL_END_COMPONENT_TYPE;
 // clang-format on
+
+namespace
+{
+  plUInt64 ToTicks(plTime time)
+  {
+    const double fTicks = time.GetSeconds() * (double)plSequenceTicksPerSecond;
+    return fTicks <= 0.0 ? 0 : (plUInt64)(fTicks + 0.5);
+  }
+
+  plTime ToTime(plUInt64 uiTicks)
+  {
+    return plTime::MakeFromSeconds((double)uiTicks / (double)plSequenceTicksPerSecond);
+  }
+
+  plTransform BlendTransform(const plTransform& from, const plTransform& to, float fWeight)
+  {
+    plTransform blended;
+    blended.m_vPosition = plMath::Lerp(from.m_vPosition, to.m_vPosition, fWeight);
+    blended.m_qRotation = plQuat::MakeSlerp(from.m_qRotation, to.m_qRotation, fWeight);
+    blended.m_vScale = to.m_vScale;
+    return blended;
+  }
+} // namespace
 
 plSequencePlayerComponent::plSequencePlayerComponent() = default;
 plSequencePlayerComponent::~plSequencePlayerComponent() = default;
@@ -57,17 +116,26 @@ void plSequencePlayerComponent::SerializeComponent(plWorldWriter& inout_stream) 
   s << m_bPlayOnStart;
   s << m_bLoop;
   s << m_fSpeed;
+
+  // version 3
+  s << m_bShowSubtitles;
 }
 
 void plSequencePlayerComponent::DeserializeComponent(plWorldReader& inout_stream)
 {
   SUPER::DeserializeComponent(inout_stream);
+  const plUInt32 uiVersion = inout_stream.GetComponentTypeVersion(GetStaticRTTI());
   auto& s = inout_stream.GetStream();
 
   s >> m_hSequence;
   s >> m_bPlayOnStart;
   s >> m_bLoop;
   s >> m_fSpeed;
+
+  if (uiVersion >= 3)
+  {
+    s >> m_bShowSubtitles;
+  }
 }
 
 void plSequencePlayerComponent::OnSimulationStarted()
@@ -78,6 +146,20 @@ void plSequencePlayerComponent::OnSimulationStarted()
   {
     Play();
   }
+}
+
+void plSequencePlayerComponent::OnDeactivated()
+{
+  // a deactivated player must not leave sounds, shots or a borrowed camera behind
+  if (m_bBindingsCreated)
+  {
+    StopAllRunningClips();
+    RestoreCameras();
+  }
+
+  m_bPlaying = false;
+
+  SUPER::OnDeactivated();
 }
 
 void plSequencePlayerComponent::SetSequenceFile(const char* szFile)
@@ -122,6 +204,13 @@ void plSequencePlayerComponent::Play()
     CreateBindings();
   }
 
+  // Only a fresh start takes the view from gameplay; resuming after a pause keeps what it had.
+  if (!m_bDrivenByParent && m_PlaybackTime.IsZero() && !m_bPlaying)
+  {
+    CaptureGameplayCamera();
+    m_bFireKeysAtStart = true;
+  }
+
   m_bPlaying = true;
 }
 
@@ -134,15 +223,38 @@ void plSequencePlayerComponent::Stop()
 {
   m_bPlaying = false;
   m_PlaybackTime = plTime::MakeZero();
+  m_bFireKeysAtStart = true;
 
-  // stopping mid-cutscene must not leave a sound or animation running
+  // stopping mid-cutscene must not leave a sound, animation or shot running
   StopAllRunningClips();
   RestoreCameras();
 }
 
 void plSequencePlayerComponent::SetPlaybackTime(plTime time)
 {
-  m_PlaybackTime = plMath::Max(time, plTime::MakeZero());
+  time = plMath::Max(time, plTime::MakeZero());
+
+  if (!m_bBindingsCreated || m_pPlayingDesc == nullptr)
+  {
+    m_PlaybackTime = time;
+    return;
+  }
+
+  AdvanceTo(plMath::Min(time, m_pPlayingDesc->GetDuration()), false);
+}
+
+void plSequencePlayerComponent::Skip()
+{
+  if (!m_bBindingsCreated)
+    CreateBindings();
+
+  if (m_pPlayingDesc == nullptr)
+    return;
+
+  // A skip is a seek to the end: keys marked "fire even if skipped" still fire, so a cutscene that
+  // hands control back on its last key does so here too. The next Update then finishes normally.
+  SetPlaybackTime(m_pPlayingDesc->GetDuration());
+  m_bPlaying = true;
 }
 
 // ---- binding resolve -------------------------------------------------------
@@ -152,6 +264,7 @@ void plSequencePlayerComponent::CreateBindings()
   m_GoFloatBindings.Clear();
   m_ComponentFloatBindings.Clear();
   m_ColorBindings.Clear();
+  m_EventBindings.Clear();
   m_pPlayingDesc.Clear();
   m_bBindingsCreated = true;
 
@@ -215,14 +328,14 @@ void plSequencePlayerComponent::CreateBindings()
     }
   }
 
-  // clips resolve to their binding's object; the component that acts on them is looked up when the
-  // clip actually fires, so an object gaining a trigger component later still works
+  // clips and events resolve to their binding's object; the component that acts on a clip is looked
+  // up when the clip actually fires, so an object gaining a trigger component later still works
   m_Clips.Clear();
   m_RunningClips.Clear();
 
   for (const plSequenceBindingDesc& bindingDesc : m_pPlayingDesc->m_Bindings)
   {
-    if (bindingDesc.m_Clips.IsEmpty())
+    if (bindingDesc.m_Clips.IsEmpty() && bindingDesc.m_Events.IsEmpty())
       continue;
 
     plHybridArray<plGameObject*, 8> targets;
@@ -237,10 +350,18 @@ void plSequencePlayerComponent::CreateBindings()
       binding.m_pClip = &clipDesc;
       binding.m_hObject = targets[0]->GetHandle();
     }
+
+    if (!bindingDesc.m_Events.IsEmpty())
+    {
+      EventBinding& events = m_EventBindings.ExpandAndGetRef();
+      events.m_pEvents = &bindingDesc.m_Events;
+      events.m_hObject = targets[0]->GetHandle();
+    }
   }
 
   // sequence-level clips are not attached to anything in the scene, so they play on the player's
-  // own object - which is what lets a cutscene carry its own music and VO
+  // own object - which is what lets a cutscene carry its own music and VO. A shot never plays on
+  // this object: StartClip gives it an object of its own.
   for (const plSequenceClipDesc& clipDesc : m_pPlayingDesc->m_Clips)
   {
     ClipBinding& binding = m_Clips.ExpandAndGetRef();
@@ -290,12 +411,213 @@ void plSequencePlayerComponent::ResolveCameraCuts()
   m_CameraCuts.Sort([](const CameraCutBinding& lhs, const CameraCutBinding& rhs) -> bool { return lhs.m_uiStartTick < rhs.m_uiStartTick; });
 }
 
+void plSequencePlayerComponent::CaptureGameplayCamera()
+{
+  m_hGameplayCamera.Invalidate();
+
+  if (m_pPlayingDesc == nullptr || m_CameraCuts.IsEmpty())
+    return;
+
+  const plCameraComponentManager* pManager = GetWorld()->GetComponentManager<plCameraComponentManager>();
+  if (pManager == nullptr)
+    return;
+
+  // The camera the player is looking through: an active main-view camera that is not one of ours.
+  for (auto it = pManager->GetComponents(); it.IsValid(); ++it)
+  {
+    const plCameraComponent* pCamera = &(*it);
+    if (!pCamera->IsActiveAndInitialized() || pCamera->GetUsageHint() != plCameraUsageHint::MainView)
+      continue;
+
+    bool bOurs = false;
+    for (const CameraCutBinding& cut : m_CameraCuts)
+    {
+      if (cut.m_hCamera == pCamera->GetHandle())
+      {
+        bOurs = true;
+        break;
+      }
+    }
+
+    if (bOurs)
+      continue;
+
+    m_hGameplayCamera = pCamera->GetHandle();
+    m_GameplayCameraStart = pCamera->GetOwner()->GetGlobalTransform();
+    break;
+  }
+}
+
+// ---- playback ---------------------------------------------------------------
+
+void plSequencePlayerComponent::Update()
+{
+  // A shot is driven by the sequence it belongs to, never by the clock.
+  if (m_bDrivenByParent)
+    return;
+
+  if (!m_bPlaying || m_pPlayingDesc == nullptr)
+  {
+    DrawSubtitle(); // a paused line stays up
+    return;
+  }
+
+  const plTime tStart = m_PlaybackTime;
+  const plTime duration = m_pPlayingDesc->GetDuration();
+  plTime tNew = m_PlaybackTime + GetWorld()->GetClock().GetTimeDiff() * (double)m_fSpeed;
+
+  bool bFinished = false;
+  if (tNew >= duration)
+  {
+    if (m_bLoop && duration.IsPositive())
+    {
+      // play out to the end, then carry on from the start: both halves are continuous playback
+      AdvanceTo(duration, true);
+
+      while (tNew >= duration)
+      {
+        tNew -= duration;
+      }
+
+      m_PlaybackTime = plTime::MakeZero();
+      m_bFireKeysAtStart = true;
+      AdvanceTo(tNew, true);
+    }
+    else
+    {
+      bFinished = true;
+      AdvanceTo(duration, true);
+    }
+  }
+  else
+  {
+    AdvanceTo(tNew, true);
+  }
+
+  PL_IGNORE_UNUSED(tStart);
+
+  if (bFinished)
+  {
+    m_bPlaying = false;
+
+    // anything still sounding would outlive the cutscene otherwise
+    StopAllRunningClips();
+
+    // hand the view back to whatever owned it before the cutscene
+    RestoreCameras();
+
+    m_PlaybackTime = plTime::MakeZero();
+    m_bFireKeysAtStart = true;
+
+    plMsgSequenceFinished msg;
+    m_SequenceFinishedMsgSender.SendEventMessage(msg, this, GetOwner());
+  }
+  else
+  {
+    DrawSubtitle();
+  }
+}
+
+void plSequencePlayerComponent::AdvanceTo(plTime newTime, bool bContinuous)
+{
+  if (m_pPlayingDesc == nullptr)
+  {
+    m_PlaybackTime = newTime;
+    return;
+  }
+
+  FireEvents(m_PlaybackTime, newTime, bContinuous);
+  m_PlaybackTime = newTime;
+
+  Evaluate();
+}
+
+void plSequencePlayerComponent::Evaluate()
+{
+  ApplyAnimations(m_PlaybackTime);
+  UpdateClips(m_PlaybackTime);
+
+  // This sequence's cut first, then the shots: a shot with cameras of its own makes this sequence step
+  // aside, and when both use the same camera the shot's promotion has to be the one that lands last.
+  ApplyCameraCut(m_PlaybackTime);
+  DriveShots(m_PlaybackTime);
+  UpdateGameplayBlendOut(ToTicks(m_PlaybackTime));
+}
+
+void plSequencePlayerComponent::FireEvents(plTime startTime, plTime endTime, bool bContinuous)
+{
+  const bool bForward = endTime >= startTime;
+  if (!bForward)
+  {
+    // backwards: nothing fires, but the start of the sequence is crossed again
+    m_bFireKeysAtStart = endTime.IsZero();
+    return;
+  }
+
+  const plUInt64 uiStart = ToTicks(startTime);
+  const plUInt64 uiEnd = ToTicks(endTime);
+  const bool bIncludeStart = m_bFireKeysAtStart && uiStart == 0;
+  m_bFireKeysAtStart = false;
+
+  auto inWindow = [&](plUInt64 uiTick)
+  { return (uiTick > uiStart || (bIncludeStart && uiTick == 0)) && uiTick <= uiEnd; };
+
+  auto fire = [&](const plSequenceEventDesc& e, plGameObject* pTarget)
+  {
+    if (!bContinuous && !e.m_bFireIfSkipped)
+      return;
+
+    plMsgSequenceEvent msg;
+    msg.m_sEvent = e.m_sName;
+    msg.m_sParameter = e.m_sParameter;
+    msg.m_Time = ToTime(e.m_uiTick);
+    msg.m_bSkipped = !bContinuous;
+
+    // The generic message is what scripts listened for before events had parameters. It is still
+    // sent so those keep working; new scripts handle plMsgSequenceEvent.
+    plMsgGenericEvent generic;
+    generic.m_sMessage = e.m_sName;
+
+    if (pTarget == nullptr)
+    {
+      m_SequenceEventMsgSender.SendEventMessage(msg, this, GetOwner());
+      m_EventTrackMsgSender.SendEventMessage(generic, this, GetOwner());
+    }
+    else
+    {
+      pTarget->SendEventMessage(msg, this);
+      pTarget->SendEventMessage(generic, this);
+    }
+  };
+
+  for (const plSequenceEventDesc& e : m_pPlayingDesc->m_Events)
+  {
+    if (inWindow(e.m_uiTick))
+      fire(e, nullptr);
+  }
+
+  for (const EventBinding& binding : m_EventBindings)
+  {
+    plGameObject* pTarget = nullptr;
+    if (!GetWorld()->TryGetObject(binding.m_hObject, pTarget))
+      continue;
+
+    for (const plSequenceEventDesc& e : *binding.m_pEvents)
+    {
+      if (inWindow(e.m_uiTick))
+        fire(e, pTarget);
+    }
+  }
+}
+
+// ---- clips ------------------------------------------------------------------
+
 void plSequencePlayerComponent::UpdateClips(plTime lookupTime)
 {
   if (m_Clips.IsEmpty())
     return;
 
-  const plUInt64 uiTick = (plUInt64)(lookupTime.GetSeconds() * (double)plSequenceTicksPerSecond);
+  const plUInt64 uiTick = ToTicks(lookupTime);
 
   for (plUInt32 i = 0; i < m_Clips.GetCount(); ++i)
   {
@@ -309,53 +631,58 @@ void plSequencePlayerComponent::UpdateClips(plTime lookupTime)
 
     if (bShouldRun)
     {
-      StartClip(clip, m_Clips[i].m_hObject);
+      StartClip(m_Clips[i]);
       m_RunningClips.PushBack(i);
     }
     else
     {
-      StopClip(clip, m_Clips[i].m_hObject);
+      StopClip(m_Clips[i]);
       m_RunningClips.RemoveAndCopy(i);
     }
   }
 }
 
-void plSequencePlayerComponent::StartClip(const plSequenceClipDesc& clip, const plGameObjectHandle& hObject)
+void plSequencePlayerComponent::StartClip(ClipBinding& ref_clip)
 {
+  const plSequenceClipDesc& clip = *ref_clip.m_pClip;
+
   plGameObject* pObject = nullptr;
-  if (!GetWorld()->TryGetObject(hObject, pObject))
+  if (!GetWorld()->TryGetObject(ref_clip.m_hObject, pObject))
     return;
+
+  auto playTrigger = [&](plStringView sPlay, plStringView sStop)
+  {
+    plAudioTriggerComponent* pTrigger = nullptr;
+    if (!pObject->TryGetComponentOfBaseType(pTrigger))
+    {
+      // A cutscene should be able to play music, VO or a stinger without the level having been
+      // prepared for it, so the trigger component is created on demand rather than required to
+      // exist. Its audio proxy is created for it by plAudioSystemProxyDependentComponent.
+      GetWorld()->GetOrCreateComponentManager<plAudioTriggerComponentManager>()->CreateComponent(pObject, pTrigger);
+
+      if (pTrigger == nullptr)
+      {
+        plLog::Warning("Sequence clip: could not create an audio trigger to play '{0}'.", sPlay);
+        return;
+      }
+    }
+
+    // The clip names the trigger, so one component can serve every audio clip on this object
+    // rather than needing one component per sound.
+    if (!sPlay.IsEmpty())
+      pTrigger->SetPlayTrigger(sPlay);
+
+    if (!sStop.IsEmpty())
+      pTrigger->SetStopTrigger(sStop);
+
+    pTrigger->Play();
+  };
 
   switch (clip.m_Kind)
   {
     case plSequenceClipKind::AudioTrigger:
-    {
-      plAudioTriggerComponent* pTrigger = nullptr;
-      if (!pObject->TryGetComponentOfBaseType(pTrigger))
-      {
-        // A cutscene should be able to play music, VO or a stinger without the level having been
-        // prepared for it, so the trigger component is created on demand rather than required to
-        // exist. Its audio proxy is created for it by plAudioSystemProxyDependentComponent.
-        GetWorld()->GetOrCreateComponentManager<plAudioTriggerComponentManager>()->CreateComponent(pObject, pTrigger);
-
-        if (pTrigger == nullptr)
-        {
-          plLog::Warning("Sequence clip: could not create an audio trigger to play '{0}'.", clip.m_sPayload);
-          return;
-        }
-      }
-
-      // The clip names the trigger, so one component can serve every audio clip on this object
-      // rather than needing one component per sound.
-      if (!clip.m_sPayload.IsEmpty())
-        pTrigger->SetPlayTrigger(clip.m_sPayload);
-
-      if (!clip.m_sStopPayload.IsEmpty())
-        pTrigger->SetStopTrigger(clip.m_sStopPayload);
-
-      pTrigger->Play();
+      playTrigger(clip.m_sPayload, clip.m_sStopPayload);
       break;
-    }
 
     case plSequenceClipKind::AnimationClip:
     {
@@ -391,45 +718,125 @@ void plSequencePlayerComponent::StartClip(const plSequenceClipDesc& clip, const 
       if (clip.m_sPayload.IsEmpty())
         break;
 
-      plSequencePlayerComponent* pPlayer = nullptr;
-      if (!pObject->TryGetComponentOfBaseType(pPlayer))
+      // The check walks every player above this one, so a shot that contains its own grandparent
+      // is caught as well as one that contains itself.
+      if (IsInParentChain(clip.m_sPayload))
       {
-        GetWorld()->GetOrCreateComponentManager<plSequencePlayerComponentManager>()->CreateComponent(pObject, pPlayer);
-
-        if (pPlayer == nullptr)
-        {
-          plLog::Warning("Sequence clip: could not create a player for sub-sequence '{0}'.", clip.m_sPayload);
-          break;
-        }
-      }
-
-      // Guard against a sequence that contains itself, which would recurse until the world runs out
-      // of components.
-      if (pPlayer == this)
-      {
-        plLog::Error("Sequence clip: '{0}' would play itself as a sub-sequence.", clip.m_sPayload);
+        plLog::Error("Sequence shot: '{0}' already plays further up, so playing it here would recurse forever.", clip.m_sPayload);
         break;
       }
 
-      pPlayer->SetSequenceFile(clip.m_sPayload);
-      pPlayer->m_bLoop = false;
-      pPlayer->SetActiveFlag(true);
-      pPlayer->Play();
+      // The shot gets an object of its own below the player's owner. Starting it on the owner - the
+      // object sequence-level clips play on - would find this player instead of creating one.
+      plGameObjectDesc desc;
+      desc.m_hParent = GetOwner()->GetHandle();
+      desc.m_sName.Assign("SequenceShot");
+
+      plGameObject* pShotObject = nullptr;
+      ref_clip.m_hShotObject = GetWorld()->CreateObject(desc, pShotObject);
+
+      plSequencePlayerComponent* pShot = nullptr;
+      ref_clip.m_hShotPlayer = GetWorld()->GetOrCreateComponentManager<plSequencePlayerComponentManager>()->CreateComponent(pShotObject, pShot);
+
+      if (pShot == nullptr)
+      {
+        plLog::Warning("Sequence shot: could not create a player for '{0}'.", clip.m_sPayload);
+        break;
+      }
+
+      pShot->m_hParentPlayer = GetHandle();
+      pShot->m_bDrivenByParent = true;
+      pShot->m_bShowSubtitles = m_bShowSubtitles;
+      pShot->m_bLoop = false;
+      pShot->SetSequenceFile(clip.m_sPayload);
+      pShot->Play();
       break;
     }
+
+    case plSequenceClipKind::DialogueLine:
+    {
+      if (!clip.m_sVoice.IsEmpty())
+        playTrigger(clip.m_sVoice, {});
+
+      // The text key wins when the project has a translation for it, else the fallback text.
+      plStringView sText = clip.m_sText;
+      if (!clip.m_sPayload.IsEmpty())
+      {
+        const plStringView sTranslated = plTranslationLookup::Translate(clip.m_sPayload, plHashingUtils::StringHash(clip.m_sPayload), plTranslationUsage::Default);
+        if (!sTranslated.IsEmpty() && sTranslated != clip.m_sPayload.GetView())
+          sText = sTranslated;
+        else if (clip.m_sText.IsEmpty())
+          sText = clip.m_sPayload;
+      }
+
+      m_pActiveLine = &clip;
+      m_sActiveLineText = sText;
+
+      plMsgSequenceSubtitle msg;
+      msg.m_bShow = true;
+      msg.m_sSpeaker = clip.m_sSpeaker;
+      msg.m_sText = m_sActiveLineText;
+      msg.m_sTextKey = clip.m_sPayload;
+      msg.m_Duration = ToTime(clip.m_uiDurationTicks);
+      m_SubtitleMsgSender.SendEventMessage(msg, this, GetOwner());
+      break;
+    }
+
+    default:
+      break;
   }
 }
 
-void plSequencePlayerComponent::StopClip(const plSequenceClipDesc& clip, const plGameObjectHandle& hObject)
+void plSequencePlayerComponent::StopClip(ClipBinding& ref_clip)
 {
+  const plSequenceClipDesc& clip = *ref_clip.m_pClip;
+
+  // A shot is torn down even when the object its clip was bound to has gone.
+  if (clip.m_Kind == plSequenceClipKind::SubSequence)
+  {
+    plSequencePlayerComponent* pShot = nullptr;
+    if (GetWorld()->TryGetComponent(ref_clip.m_hShotPlayer, pShot))
+    {
+      pShot->Stop();
+    }
+
+    if (!ref_clip.m_hShotObject.IsInvalidated())
+    {
+      GetWorld()->DeleteObjectDelayed(ref_clip.m_hShotObject, false);
+    }
+
+    ref_clip.m_hShotObject.Invalidate();
+    ref_clip.m_hShotPlayer.Invalidate();
+    return;
+  }
+
+  if (clip.m_Kind == plSequenceClipKind::DialogueLine)
+  {
+    if (m_pActiveLine == &clip)
+    {
+      m_pActiveLine = nullptr;
+      m_sActiveLineText.Clear();
+    }
+
+    plMsgSequenceSubtitle msg;
+    msg.m_bShow = false;
+    msg.m_sSpeaker = clip.m_sSpeaker;
+    msg.m_sTextKey = clip.m_sPayload;
+    m_SubtitleMsgSender.SendEventMessage(msg, this, GetOwner());
+  }
+
   plGameObject* pObject = nullptr;
-  if (!GetWorld()->TryGetObject(hObject, pObject))
+  if (!GetWorld()->TryGetObject(ref_clip.m_hObject, pObject))
     return;
 
   switch (clip.m_Kind)
   {
     case plSequenceClipKind::AudioTrigger:
+    case plSequenceClipKind::DialogueLine:
     {
+      if (clip.m_Kind == plSequenceClipKind::DialogueLine && clip.m_sVoice.IsEmpty())
+        break;
+
       plAudioTriggerComponent* pTrigger = nullptr;
       if (pObject->TryGetComponentOfBaseType(pTrigger))
       {
@@ -450,15 +857,8 @@ void plSequencePlayerComponent::StopClip(const plSequenceClipDesc& clip, const p
       break;
     }
 
-    case plSequenceClipKind::SubSequence:
-    {
-      plSequencePlayerComponent* pPlayer = nullptr;
-      if (pObject->TryGetComponentOfBaseType(pPlayer) && pPlayer != this)
-      {
-        pPlayer->Stop();
-      }
+    default:
       break;
-    }
   }
 }
 
@@ -467,18 +867,107 @@ void plSequencePlayerComponent::StopAllRunningClips()
   for (plUInt32 uiIndex : m_RunningClips)
   {
     if (uiIndex < m_Clips.GetCount())
-      StopClip(*m_Clips[uiIndex].m_pClip, m_Clips[uiIndex].m_hObject);
+      StopClip(m_Clips[uiIndex]);
   }
 
   m_RunningClips.Clear();
 }
+
+// ---- shots ------------------------------------------------------------------
+
+void plSequencePlayerComponent::DriveShots(plTime lookupTime)
+{
+  const plUInt64 uiTick = ToTicks(lookupTime);
+
+  for (plUInt32 uiIndex : m_RunningClips)
+  {
+    ClipBinding& binding = m_Clips[uiIndex];
+    if (binding.m_pClip->m_Kind != plSequenceClipKind::SubSequence)
+      continue;
+
+    plSequencePlayerComponent* pShot = nullptr;
+    if (!GetWorld()->TryGetComponent(binding.m_hShotPlayer, pShot) || !pShot->m_bBindingsCreated || pShot->m_pPlayingDesc == nullptr)
+      continue;
+
+    // shot time = (time into the clip) x speed + trim
+    const plUInt64 uiInto = uiTick > binding.m_pClip->m_uiStartTick ? uiTick - binding.m_pClip->m_uiStartTick : 0;
+    const double fShotTicks = (double)uiInto * (double)binding.m_pClip->m_fSpeed + (double)binding.m_pClip->m_uiTrimStartTicks;
+    const plTime shotTime = plMath::Min(ToTime((plUInt64)plMath::Max(0.0, fShotTicks)), pShot->m_pPlayingDesc->GetDuration());
+
+    // Small forward steps are playback; anything else - a scrub, a loop, a jump - is a seek, so the
+    // shot's own keys follow the same skip rules as the parent's.
+    const plTime delta = shotTime - pShot->m_PlaybackTime;
+    const bool bContinuous = delta >= plTime::MakeZero() && delta < plTime::MakeFromMilliseconds(250);
+
+    pShot->AdvanceTo(shotTime, bContinuous);
+    pShot->DrawSubtitle();
+  }
+}
+
+bool plSequencePlayerComponent::IsShotHoldingView() const
+{
+  for (plUInt32 uiIndex : m_RunningClips)
+  {
+    const ClipBinding& binding = m_Clips[uiIndex];
+    if (binding.m_pClip->m_Kind != plSequenceClipKind::SubSequence)
+      continue;
+
+    const plSequencePlayerComponent* pShot = nullptr;
+    if (GetWorld()->TryGetComponent(binding.m_hShotPlayer, pShot) && pShot->HasCameraCuts())
+      return true;
+  }
+
+  return false;
+}
+
+bool plSequencePlayerComponent::IsInParentChain(plStringView sSequence) const
+{
+  const plSequencePlayerComponent* pPlayer = this;
+
+  while (pPlayer != nullptr)
+  {
+    if (pPlayer->m_hSequence.IsValid() && sSequence.IsEqual_NoCase(pPlayer->m_hSequence.GetResourceID()))
+      return true;
+
+    const plSequencePlayerComponent* pParent = nullptr;
+    if (pPlayer->m_hParentPlayer.IsInvalidated() || !GetWorld()->TryGetComponent(pPlayer->m_hParentPlayer, pParent))
+      break;
+
+    pPlayer = pParent;
+  }
+
+  return false;
+}
+
+// ---- cameras ----------------------------------------------------------------
 
 void plSequencePlayerComponent::ApplyCameraCut(plTime lookupTime)
 {
   if (m_CameraCuts.IsEmpty())
     return;
 
-  const plUInt64 uiTick = (plUInt64)(lookupTime.GetSeconds() * (double)plSequenceTicksPerSecond);
+  const plUInt64 uiTick = ToTicks(lookupTime);
+
+  // While a shot with its own cameras runs, the shot owns the view: this sequence's cut steps aside
+  // and takes the view back when the shot ends.
+  if (IsShotHoldingView())
+  {
+    if (m_iActiveCameraCut >= 0)
+    {
+      EndCameraBlend();
+      EndGameplayBlendOut();
+
+      plCameraComponent* pPrev = nullptr;
+      if (GetWorld()->TryGetComponent(m_CameraCuts[m_iActiveCameraCut].m_hCamera, pPrev))
+      {
+        if (const plInt32* pOriginal = m_RestoreCameraHints.GetValue(m_CameraCuts[m_iActiveCameraCut].m_hCamera))
+          pPrev->SetUsageHint(static_cast<plCameraUsageHint::Enum>(*pOriginal));
+      }
+
+      m_iActiveCameraCut = -1;
+    }
+    return;
+  }
 
   // the last cut that has started is the active one
   plInt32 iActive = -1;
@@ -498,6 +987,9 @@ void plSequencePlayerComponent::ApplyCameraCut(plTime lookupTime)
   }
 
   const plInt32 iPrevious = m_iActiveCameraCut;
+
+  // the blend out belongs to one cut; a different cut starts from its own pose
+  EndGameplayBlendOut();
 
   // demote the outgoing camera before promoting the incoming one, or a frame could see two
   if (m_iActiveCameraCut >= 0 && m_iActiveCameraCut < (plInt32)m_CameraCuts.GetCount())
@@ -520,6 +1012,15 @@ void plSequencePlayerComponent::ApplyCameraCut(plTime lookupTime)
   if (!GetWorld()->TryGetComponent(m_CameraCuts[iActive].m_hCamera, pCamera))
     return;
 
+  // The gameplay camera steps down while the sequence holds the view, so the two never compete
+  // for it. RestoreCameras gives it back.
+  plCameraComponent* pGameplay = nullptr;
+  if (GetWorld()->TryGetComponent(m_hGameplayCamera, pGameplay) && !m_RestoreCameraHints.Contains(m_hGameplayCamera))
+  {
+    m_RestoreCameraHints.Insert(m_hGameplayCamera, (plInt32)pGameplay->GetUsageHint());
+    pGameplay->SetUsageHint(plCameraUsageHint::None);
+  }
+
   if (!m_RestoreCameraHints.Contains(m_CameraCuts[iActive].m_hCamera))
     m_RestoreCameraHints.Insert(m_CameraCuts[iActive].m_hCamera, (plInt32)pCamera->GetUsageHint());
 
@@ -529,27 +1030,45 @@ void plSequencePlayerComponent::ApplyCameraCut(plTime lookupTime)
   // the outgoing camera may itself be animated, so it has to be sampled now, not looked up later.
   EndCameraBlend();
 
+  plGameObject* pIncoming = pCamera->GetOwner();
+
   if (m_CameraCuts[iActive].m_uiBlendInTicks > 0 && iPrevious >= 0)
   {
     plCameraComponent* pPrevCamera = nullptr;
-    plGameObject* pIncoming = pCamera->GetOwner();
 
     if (GetWorld()->TryGetComponent(m_CameraCuts[iPrevious].m_hCamera, pPrevCamera) && pIncoming != nullptr)
     {
       m_hBlendingCamera = pIncoming->GetHandle();
       m_BlendCameraRestore = pIncoming->GetGlobalTransform();
       m_BlendFromTransform = pPrevCamera->GetOwner()->GetGlobalTransform();
+      m_uiBlendStartTick = m_CameraCuts[iActive].m_uiStartTick;
+      m_uiBlendTicks = m_CameraCuts[iActive].m_uiBlendInTicks;
+      m_BlendCurve = plSequenceBlendCurve::EaseInOut;
       m_bBlendActive = true;
     }
   }
+  else if (iPrevious < 0 && iActive == 0 && m_pPlayingDesc != nullptr && m_pPlayingDesc->m_uiGameplayBlendInTicks > 0 &&
+           uiTick < m_CameraCuts[0].m_uiStartTick + m_pPlayingDesc->m_uiGameplayBlendInTicks && !m_hGameplayCamera.IsInvalidated() &&
+           pIncoming != nullptr)
+  {
+    // The first cut eases in from where the player's camera was when the cutscene started. Only
+    // inside the blend window: a cut taking the view back from a shot later on must not replay it.
+    m_hBlendingCamera = pIncoming->GetHandle();
+    m_BlendCameraRestore = pIncoming->GetGlobalTransform();
+    m_BlendFromTransform = m_GameplayCameraStart;
+    m_uiBlendStartTick = m_CameraCuts[iActive].m_uiStartTick;
+    m_uiBlendTicks = m_pPlayingDesc->m_uiGameplayBlendInTicks;
+    m_BlendCurve = m_pPlayingDesc->m_GameplayBlendCurve;
+    m_bBlendActive = true;
+  }
+
+  UpdateCameraBlend(uiTick);
 }
 
 void plSequencePlayerComponent::UpdateCameraBlend(plUInt64 uiTick)
 {
-  if (!m_bBlendActive || m_iActiveCameraCut < 0)
+  if (!m_bBlendActive)
     return;
-
-  const CameraCutBinding& cut = m_CameraCuts[m_iActiveCameraCut];
 
   plGameObject* pCameraObject = nullptr;
   if (!GetWorld()->TryGetObject(m_hBlendingCamera, pCameraObject))
@@ -558,24 +1077,18 @@ void plSequencePlayerComponent::UpdateCameraBlend(plUInt64 uiTick)
     return;
   }
 
-  const plUInt64 uiElapsed = uiTick > cut.m_uiStartTick ? uiTick - cut.m_uiStartTick : 0;
+  const plUInt64 uiElapsed = uiTick > m_uiBlendStartTick ? uiTick - m_uiBlendStartTick : 0;
 
-  if (uiElapsed >= cut.m_uiBlendInTicks)
+  if (uiElapsed >= m_uiBlendTicks)
   {
     EndCameraBlend();
     return;
   }
 
-  const float fLerp = (float)((double)uiElapsed / (double)cut.m_uiBlendInTicks);
-  // smoothstep: a linear camera move starts and stops with a visible jerk
-  const float fEased = fLerp * fLerp * (3.0f - 2.0f * fLerp);
+  const float fLerp = (float)((double)uiElapsed / (double)m_uiBlendTicks);
+  const float fWeight = plSequenceBlendCurve::Apply(m_BlendCurve, fLerp);
 
-  plTransform blended;
-  blended.m_vPosition = plMath::Lerp(m_BlendFromTransform.m_vPosition, m_BlendCameraRestore.m_vPosition, fEased);
-  blended.m_qRotation = plQuat::MakeSlerp(m_BlendFromTransform.m_qRotation, m_BlendCameraRestore.m_qRotation, fEased);
-  blended.m_vScale = m_BlendCameraRestore.m_vScale;
-
-  pCameraObject->SetGlobalTransform(blended);
+  pCameraObject->SetGlobalTransform(BlendTransform(m_BlendFromTransform, m_BlendCameraRestore, fWeight));
 }
 
 void plSequencePlayerComponent::EndCameraBlend()
@@ -596,10 +1109,73 @@ void plSequencePlayerComponent::EndCameraBlend()
   m_hBlendingCamera.Invalidate();
 }
 
+void plSequencePlayerComponent::UpdateGameplayBlendOut(plUInt64 uiTick)
+{
+  if (m_pPlayingDesc == nullptr || m_bLoop || m_bDrivenByParent)
+    return;
+
+  const plUInt64 uiBlendTicks = m_pPlayingDesc->m_uiGameplayBlendOutTicks;
+  const plUInt64 uiDuration = m_pPlayingDesc->m_uiDurationTicks;
+
+  plCameraComponent* pGameplay = nullptr;
+  if (uiBlendTicks == 0 || m_iActiveCameraCut < 0 || !GetWorld()->TryGetComponent(m_hGameplayCamera, pGameplay))
+  {
+    EndGameplayBlendOut();
+    return;
+  }
+
+  const plUInt64 uiWindowStart = uiDuration > uiBlendTicks ? uiDuration - uiBlendTicks : 0;
+  if (uiTick < uiWindowStart)
+  {
+    // scrubbed back out of the window
+    EndGameplayBlendOut();
+    return;
+  }
+
+  plCameraComponent* pCut = nullptr;
+  if (!GetWorld()->TryGetComponent(m_CameraCuts[m_iActiveCameraCut].m_hCamera, pCut))
+    return;
+
+  if (m_iBlendOutCut != m_iActiveCameraCut)
+  {
+    // a cut-to-cut blend still running into this camera finishes first, so its pose is final
+    EndCameraBlend();
+    EndGameplayBlendOut();
+
+    m_iBlendOutCut = m_iActiveCameraCut;
+    m_hBlendOutCamera = pCut->GetOwner()->GetHandle();
+    m_BlendOutRestore = pCut->GetOwner()->GetGlobalTransform();
+    m_BlendOutFrom = m_BlendOutRestore;
+  }
+
+  // Towards the live pose: the player may have moved since the cutscene started, and the blend has
+  // to land where the gameplay camera is now, not where it was.
+  const float fLerp = (float)((double)(uiTick - uiWindowStart) / (double)plMath::Max<plUInt64>(1, uiBlendTicks));
+  const float fWeight = plSequenceBlendCurve::Apply(m_pPlayingDesc->m_GameplayBlendCurve, fLerp);
+
+  pCut->GetOwner()->SetGlobalTransform(BlendTransform(m_BlendOutFrom, pGameplay->GetOwner()->GetGlobalTransform(), fWeight));
+}
+
+void plSequencePlayerComponent::EndGameplayBlendOut()
+{
+  if (m_iBlendOutCut < 0)
+    return;
+
+  plGameObject* pCameraObject = nullptr;
+  if (GetWorld()->TryGetObject(m_hBlendOutCamera, pCameraObject))
+  {
+    pCameraObject->SetGlobalTransform(m_BlendOutRestore);
+  }
+
+  m_hBlendOutCamera.Invalidate();
+  m_iBlendOutCut = -1;
+}
+
 void plSequencePlayerComponent::RestoreCameras()
 {
   // before the hints, so a camera stopped mid-blend goes back to its authored pose
   EndCameraBlend();
+  EndGameplayBlendOut();
 
   for (auto it = m_RestoreCameraHints.GetIterator(); it.IsValid(); ++it)
   {
@@ -614,9 +1190,42 @@ void plSequencePlayerComponent::RestoreCameras()
   m_iActiveCameraCut = -1;
 }
 
+// ---- subtitles --------------------------------------------------------------
+
+void plSequencePlayerComponent::DrawSubtitle()
+{
+  if (!m_bShowSubtitles || m_pActiveLine == nullptr || m_sActiveLineText.IsEmpty())
+    return;
+
+  // Info text collects until the next frame is extracted; queue the line once per render frame, or
+  // extra world updates in a frame stack copies of it on screen.
+  if (m_uiSubtitleFrame == plRenderWorld::GetFrameCounter())
+    return;
+
+  m_uiSubtitleFrame = plRenderWorld::GetFrameCounter();
+
+  plStringBuilder sLine;
+  if (m_pActiveLine->m_sSpeaker.IsEmpty())
+    sLine = m_sActiveLineText;
+  else
+    sLine.Set(m_pActiveLine->m_sSpeaker, ": ", m_sActiveLineText);
+
+  plDebugRenderer::DrawInfoText(plDebugRendererContext(GetWorld()), plDebugTextPlacement::BottomCenter, "Subtitles", plFmt("{}", sLine), plColor::White);
+}
+
+// ---- binding resolve helpers --------------------------------------------------
+
 void plSequencePlayerComponent::ResolveBindingTargets(plStringView sObjectPath, const plRTTI* pComponentRtti, plHybridArray<plGameObject*, 8>& out_targets)
 {
   out_targets.Clear();
+
+  // a shot resolves exactly as the sequence it belongs to
+  plSequencePlayerComponent* pParent = nullptr;
+  if (!m_hParentPlayer.IsInvalidated() && GetWorld()->TryGetComponent(m_hParentPlayer, pParent))
+  {
+    pParent->ResolveBindingTargets(sObjectPath, pComponentRtti, out_targets);
+    return;
+  }
 
   // explicit root wins
   plGameObject* pRoot = nullptr;
@@ -811,61 +1420,6 @@ void plSequencePlayerComponent::CreateColorBinding(const plSequenceTrackDesc* pT
 }
 
 // ---- evaluation ------------------------------------------------------------
-
-void plSequencePlayerComponent::Update()
-{
-  if (!m_bPlaying || m_pPlayingDesc == nullptr)
-    return;
-
-  const plTime tStart = m_PlaybackTime;
-  const plTime duration = m_pPlayingDesc->GetDuration();
-
-  m_PlaybackTime += GetWorld()->GetClock().GetTimeDiff() * (double)m_fSpeed;
-
-  bool bFinished = false;
-  if (m_PlaybackTime >= duration)
-  {
-    if (m_bLoop && duration.IsPositive())
-    {
-      EvaluateEventTrack(tStart, duration);
-
-      while (m_PlaybackTime >= duration)
-      {
-        m_PlaybackTime -= duration;
-      }
-
-      EvaluateEventTrack(plTime::MakeZero(), m_PlaybackTime);
-    }
-    else
-    {
-      m_PlaybackTime = duration;
-      bFinished = true;
-      EvaluateEventTrack(tStart, m_PlaybackTime);
-    }
-  }
-  else
-  {
-    EvaluateEventTrack(tStart, m_PlaybackTime);
-  }
-
-  ApplyAnimations(m_PlaybackTime);
-  ApplyCameraCut(m_PlaybackTime);
-  UpdateClips(m_PlaybackTime);
-
-  if (bFinished)
-  {
-    m_bPlaying = false;
-
-    // anything still sounding would outlive the cutscene otherwise
-    StopAllRunningClips();
-
-    // hand the view back to whatever owned it before the cutscene
-    RestoreCameras();
-
-    plMsgSequenceFinished msg;
-    m_SequenceFinishedMsgSender.SendEventMessage(msg, this, GetOwner());
-  }
-}
 
 void plSequencePlayerComponent::ApplyAnimations(plTime lookupTime)
 {
@@ -1068,24 +1622,6 @@ void plSequencePlayerComponent::ApplyColorAnimation(const ColorBinding& binding,
     finalColor.ScaleRGB(fIntensity);
     binding.m_pMemberProperty->SetValuePtr(binding.m_pObject, &finalColor);
     return;
-  }
-}
-
-void plSequencePlayerComponent::EvaluateEventTrack(plTime startTime, plTime endTime)
-{
-  const plEventTrack& track = m_pPlayingDesc->m_EventTrack;
-
-  if (track.IsEmpty())
-    return;
-
-  plHybridArray<plHashedString, 8> events;
-  track.Sample(startTime, endTime, events);
-
-  for (const plHashedString& sEvent : events)
-  {
-    plMsgGenericEvent msg;
-    msg.m_sMessage = sEvent;
-    m_EventTrackMsgSender.SendEventMessage(msg, this, GetOwner());
   }
 }
 

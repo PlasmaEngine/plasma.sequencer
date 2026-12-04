@@ -2,6 +2,7 @@
 
 #include <Core/World/Component.h>
 #include <EditorPluginSequencer/SequenceAsset/SequenceModel.h>
+#include <EditorPluginSequencer/SequenceAsset/SequenceTrackTypes.h>
 #include <EditorUi/Widgets.h>
 #include <ToolsFoundation/Object/DocumentObjectManager.h>
 
@@ -82,46 +83,20 @@ namespace
     return sComponentType.IsEmpty() ? plEditorUi::IconPath(plEditorUi::Icon::Move) : plString(":/AssetIcons/Curve1D.svg");
   }
 
-  plColorGammaUB ColorForClipKind(plSequenceClipKind::Enum kind)
+  // Lane names, colours and icons come from the track type list, the one place each type is described.
+  plColorGammaUB ColorForType(const plSequenceTrackType* pType)
   {
-    switch (kind)
-    {
-      case plSequenceClipKind::AnimationClip:
-        return CategoryColor("Animation");
-      case plSequenceClipKind::SubSequence:
-        return CategoryColor("Scripting");
-      case plSequenceClipKind::AudioTrigger:
-      default:
-        return CategoryColor("Audio");
-    }
+    return CategoryColor(pType != nullptr ? pType->m_sColorCategory.GetData() : "Utilities");
   }
 
-  plString IconForClipKind(plSequenceClipKind::Enum kind)
+  plString IconForType(const plSequenceTrackType* pType)
   {
-    switch (kind)
-    {
-      case plSequenceClipKind::AnimationClip:
-        return ":/AssetIcons/Animation_Clip.svg";
-      case plSequenceClipKind::SubSequence:
-        return ":/AssetIcons/Sequence.svg";
-      case plSequenceClipKind::AudioTrigger:
-      default:
-        return plEditorUi::IconPath(plEditorUi::Icon::Volume);
-    }
+    return pType != nullptr ? pType->m_sIcon : plString(":/TypeIcons/DefaultIcon.svg");
   }
 
-  const char* NameForClipKind(plSequenceClipKind::Enum kind)
+  plString NameForType(const plSequenceTrackType* pType)
   {
-    switch (kind)
-    {
-      case plSequenceClipKind::AnimationClip:
-        return "Animation";
-      case plSequenceClipKind::SubSequence:
-        return "Sub-Sequence";
-      case plSequenceClipKind::AudioTrigger:
-      default:
-        return "Audio";
-    }
+    return pType != nullptr ? pType->m_sName : plString("Clips");
   }
 
   /// The axis a target selects within a vector or quaternion property, or -1 for a whole-value
@@ -217,6 +192,18 @@ void plSequenceModel::DocumentStructureEventHandler(const plDocumentObjectStruct
 
   // Key-level changes leave the row set untouched - repaint only, never reset (a reset clears the
   // outliner selection, which clears the curve editor mid-drag).
+  // An event key decides whether a binding shows its Events lane and what the lanes' counts read,
+  // so adding or removing one reshapes the rows.
+  if (pType == plGetStaticRTTI<plEventTrackControlPointData>())
+  {
+    if (e.m_EventType == plDocumentObjectStructureEvent::Type::AfterObjectAdded ||
+        e.m_EventType == plDocumentObjectStructureEvent::Type::AfterObjectRemoved)
+    {
+      RebuildModel();
+    }
+    return;
+  }
+
   if (pType == plGetStaticRTTI<plCurveControlPointData>() || pType == plGetStaticRTTI<plSingleCurveData>() ||
       pType == plGetStaticRTTI<plColorControlPoint>() || pType == plGetStaticRTTI<plAlphaControlPoint>() ||
       pType == plGetStaticRTTI<plIntensityControlPoint>())
@@ -301,17 +288,21 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
 
   // A lane exists when the owner declares it, and also when clips of that kind are present - so
   // data authored before lanes were explicit still has a home.
-  bool bLaneWanted[3] = {false, false, false};
+  constexpr plInt32 KindCount = plSequenceClipKind::Count;
+  bool bLaneWanted[KindCount] = {};
+  bool bEventLaneWanted = false;
 
   const plInt32 iLaneCount = pOwnerObj->GetTypeAccessor().GetCount("ClipLanes");
   for (plInt32 l = 0; l < iLaneCount; ++l)
   {
     const plInt64 iKind = pOwnerObj->GetTypeAccessor().GetValue("ClipLanes", l).ConvertTo<plInt64>();
-    if (iKind >= 0 && iKind < 3)
+    if (iKind >= 0 && iKind < KindCount)
       bLaneWanted[iKind] = true;
+    else if (iKind == plSequenceEventLaneMarker)
+      bEventLaneWanted = true;
   }
 
-  plInt32 iClipsPerKind[3] = {0, 0, 0};
+  plInt32 iClipsPerKind[KindCount] = {};
   const plInt32 iClipCount = pOwnerObj->GetTypeAccessor().GetCount("Clips");
   for (plInt32 c = 0; c < iClipCount; ++c)
   {
@@ -324,15 +315,20 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
       continue;
 
     const plInt64 iKind = pClipObj->GetTypeAccessor().GetValue("Kind").ConvertTo<plInt64>();
-    if (iKind >= 0 && iKind < 3)
+    if (iKind >= 0 && iKind < KindCount)
     {
       bLaneWanted[iKind] = true;
       ++iClipsPerKind[iKind];
     }
   }
 
-  for (int k = 0; k < 3; ++k)
+  // lanes in the order of the track type list, so the outliner and the + Track menu agree
+  for (const plSequenceTrackType& type : plSequenceTrackTypes::GetAll())
   {
+    if (type.m_Lane != plSequenceTrackLane::Clips || type.m_iClipKind < 0 || type.m_iClipKind >= KindCount)
+      continue;
+
+    const plInt32 k = type.m_iClipKind;
     if (!bLaneWanted[k])
       continue;
 
@@ -341,10 +337,30 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
     Node& laneNode = m_Nodes[AddNode(iParentNode, RowKind::ClipLane)];
     laneNode.m_ObjectGuid = pOwnerObj->GetGuid(); // clips belong to their owner, binding or sequence
     laneNode.m_ClipKind = kind;
-    laneNode.m_sDisplay = plStringBuilder(szDisplayPrefix, NameForClipKind(kind));
-    laneNode.m_Color = ColorForClipKind(kind);
-    laneNode.m_sIconPath = IconForClipKind(kind);
-    laneNode.m_sSubText = CountLabel(iClipsPerKind[k], "empty", "clips");
+    laneNode.m_sDisplay = plStringBuilder(szDisplayPrefix, NameForType(&type));
+    laneNode.m_Color = ColorForType(&type);
+    laneNode.m_sIconPath = IconForType(&type);
+    laneNode.m_sSubText = CountLabel(iClipsPerKind[k], "empty", kind == plSequenceClipKind::DialogueLine ? "lines" : kind == plSequenceClipKind::SubSequence ? "shots" : "clips");
+  }
+
+  // A binding's Events lane: its keys are sent to the bound object. Shown once asked for, or once it
+  // has keys.
+  if (pOwnerObj->GetType() == plGetStaticRTTI<plSequenceBinding>())
+  {
+    const plDocumentObject* pEventTrackObj = m_pDocument->GetBindingEventTrackObject(pOwnerObj->GetGuid());
+    const plInt32 iEventCount = pEventTrackObj != nullptr ? pEventTrackObj->GetTypeAccessor().GetCount("ControlPoints") : 0;
+
+    if (pEventTrackObj != nullptr && (bEventLaneWanted || iEventCount > 0))
+    {
+      const plSequenceTrackType* pType = plSequenceTrackTypes::FindLaneType(plSequenceTrackLane::Events);
+
+      Node& eventNode = m_Nodes[AddNode(iParentNode, RowKind::EventLane)];
+      eventNode.m_ObjectGuid = pEventTrackObj->GetGuid();
+      eventNode.m_sDisplay = NameForType(pType);
+      eventNode.m_Color = ColorForType(pType);
+      eventNode.m_sIconPath = IconForType(pType);
+      eventNode.m_sSubText = CountLabel(iEventCount, "sent to this object", "events");
+    }
   }
 }
 
@@ -359,10 +375,12 @@ void plSequenceModel::RebuildModel()
   // Camera cuts are sequence-level, not per-binding: one lane pinned above the bindings, always
   // present so there is somewhere to drop the first cut.
   {
+    const plSequenceTrackType* pType = plSequenceTrackTypes::FindLaneType(plSequenceTrackLane::CameraCuts);
+
     Node& cutNode = m_Nodes[AddNode(-1, RowKind::CameraCutLane)];
-    cutNode.m_sDisplay = "Camera Cuts";
-    cutNode.m_Color = CategoryColor("Rendering");
-    cutNode.m_sIconPath = plEditorUi::IconPath(plEditorUi::Icon::Camera);
+    cutNode.m_sDisplay = NameForType(pType);
+    cutNode.m_Color = ColorForType(pType);
+    cutNode.m_sIconPath = IconForType(pType);
 
     const plInt32 iCutCount = pPropObj->GetTypeAccessor().GetCount("CameraCuts");
     cutNode.m_sSubText = CountLabel(iCutCount, "no cuts", "cuts");
@@ -372,19 +390,21 @@ void plSequenceModel::RebuildModel()
   // be seen against the shots and clips they are supposed to line up with.
   if (const plDocumentObject* pEventTrackObj = m_pDocument->GetEventTrackObject())
   {
+    const plSequenceTrackType* pType = plSequenceTrackTypes::FindLaneType(plSequenceTrackLane::Events);
+
     Node& eventNode = m_Nodes[AddNode(-1, RowKind::EventLane)];
     eventNode.m_ObjectGuid = pEventTrackObj->GetGuid();
-    eventNode.m_sDisplay = "Events";
-    eventNode.m_Color = CategoryColor("Gameplay");
-    eventNode.m_sIconPath = plEditorUi::IconPath(plEditorUi::Icon::Event);
+    eventNode.m_sDisplay = NameForType(pType);
+    eventNode.m_Color = ColorForType(pType);
+    eventNode.m_sIconPath = IconForType(pType);
 
     const plInt32 iEventCount = pEventTrackObj->GetTypeAccessor().GetCount("ControlPoints");
     eventNode.m_sSubText = CountLabel(iEventCount, "no events", "events");
   }
 
-  // Clip lanes attached to nothing in the scene - music, VO, stingers - sit at the top next to the
+  // Clip lanes attached to nothing in the scene - dialogue, shots, music - sit at the top next to the
   // cuts, because they belong to the sequence rather than to any one object in it.
-  AddClipLaneNodes(pPropObj, -1, "Sequence ");
+  AddClipLaneNodes(pPropObj, -1, "");
 
   // Walk the document objects (not the native mirror) so nodes carry command-addressable guids.
   const plInt32 iBindingCount = pPropObj->GetTypeAccessor().GetCount("Bindings");

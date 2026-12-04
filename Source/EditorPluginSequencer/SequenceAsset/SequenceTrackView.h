@@ -102,6 +102,7 @@ private:
   void OnSelectionChanged();
   void OnAddKey(plInt32 iLane, double fTime);
   void OnKeyActivated(plUInt64 uiKey);
+  void OnClipActivated(plUInt64 uiClip);
   void OnContextMenu(const plEngineTrackViewEvent& e);
   void OnKeyPress(const plEditorUiKeyEvent& key);
   void OnEditClip(plUInt64 uiClip, double fStart, double fDuration);

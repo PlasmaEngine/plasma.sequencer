@@ -8,6 +8,7 @@
 #include <Foundation/Utilities/ConversionUtils.h>
 #include <AudioSystem/Components/AudioTriggerComponent.h>
 #include <RendererCore/Components/CameraComponent.h>
+#include <RendererCore/Debug/DebugRenderer.h>
 #include <RendererCore/Pipeline/View.h>
 #include <RendererCore/RenderWorld/RenderWorld.h>
 
@@ -116,6 +117,14 @@ void plSequenceContext::HandleMessage(const plEditorEngineDocumentMsg* pMsg)
       else if (sVerb == "stop")
         StopPreviewAudio(sObject);
 
+      return;
+    }
+
+    // "Speaker: line" of the dialogue at the playhead, or empty. Drawn every frame until it changes,
+    // in the same place the player's default subtitle goes.
+    if (pConfig->m_sWhatToDo == "SequenceSubtitlePreview")
+    {
+      m_sSubtitlePreview = pConfig->m_sValue;
       return;
     }
   }
@@ -290,6 +299,20 @@ void plSequenceContext::UpdateDocumentContext()
     }
   }
 
+  // Info text collects until the next frame is extracted, and this runs several times per rendered
+  // frame, so the line is queued once per render frame or it stacks up on screen. Only the editor's
+  // viewports get it: the cut thumbnails share this world and must show the shot, not the subtitle.
+  if (!m_sSubtitlePreview.IsEmpty() && m_uiSubtitleFrame != plRenderWorld::GetFrameCounter())
+  {
+    m_uiSubtitleFrame = plRenderWorld::GetFrameCounter();
+
+    for (const plEngineProcessViewContext* pEditorView : m_ViewContexts)
+    {
+      if (pEditorView != nullptr)
+        plDebugRenderer::DrawInfoText(plDebugRendererContext(pEditorView->GetViewHandle()), plDebugTextPlacement::BottomCenter, "Subtitles", plFmt("{}", m_sSubtitlePreview), plColor::White);
+    }
+  }
+
   plEngineProcessDocumentContext::UpdateDocumentContext();
 }
 
@@ -412,6 +435,53 @@ bool plSequenceContext::UpdateThumbnailViewContext(plEngineProcessViewContext* p
   camera.SetCameraMode(plCameraMode::PerspectiveFixedFovY, m_fThumbnailCameraFov, 0.1f, 1000.0f);
   // Plasma game objects look down +X with +Z up
   camera.LookAt(vPosition, vPosition + (qRotation * plVec3(1, 0, 0)), qRotation * plVec3(0, 0, 1));
+
+  // One shared view renders every cut's thumbnail in a handful of frames. When it jumps to another
+  // camera, history from the previous shot (anti-aliasing, accumulated lighting) is still in its
+  // passes and the first images come out washed out. Each jump is a camera cut for the view, and the
+  // capture waits a few frames for the history to rebuild from the new camera. A render to disk is one
+  // continuous shot driven frame by frame, so it is left alone.
+  if (!m_bRenderMode && !m_ThumbnailCameraTransform.IsEqual(m_LastThumbnailCameraTransform, 0.001f))
+  {
+    m_LastThumbnailCameraTransform = m_ThumbnailCameraTransform;
+    m_uiThumbnailSettleFrames = ThumbnailSettleFrames;
+
+    plView* pView = nullptr;
+    if (plRenderWorld::TryGetView(pViewContext->GetViewHandle(), pView))
+      pView->NotifyCameraCut();
+  }
+
+  // The thumbnail view has no exposure of its own: it renders at the camera's default exposure while
+  // the editor's viewport meters the scene, which left every cut thumbnail white against a bright sky.
+  // It takes the viewport's exposure settings instead. For filmstrip images adaptation snaps, since
+  // each image is a few frames of a different shot; a render to disk is one continuous shot and keeps
+  // the viewport's adaptation speed.
+  plView* pThumbnailView = nullptr;
+  if (plRenderWorld::TryGetView(pViewContext->GetViewHandle(), pThumbnailView))
+  {
+    for (const plEngineProcessViewContext* pEditorView : m_ViewContexts)
+    {
+      plView* pSource = nullptr;
+      if (pEditorView == nullptr || !plRenderWorld::TryGetView(pEditorView->GetViewHandle(), pSource) || !pSource->GetData().m_bHasExposureSettings)
+        continue;
+
+      plViewExposureSettings exposure = pSource->GetExposureSettings();
+      if (!m_bRenderMode)
+      {
+        exposure.m_fSpeedUpEVPerSec = 0.0f;
+        exposure.m_fSpeedDownEVPerSec = 0.0f;
+      }
+
+      pThumbnailView->SetExposureSettings(exposure);
+      break;
+    }
+  }
+
+  if (m_uiThumbnailSettleFrames > 0)
+  {
+    --m_uiThumbnailSettleFrames;
+    return false; // holds the convergence counter back
+  }
 
   return true;
 }

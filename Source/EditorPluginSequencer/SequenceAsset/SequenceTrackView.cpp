@@ -1,5 +1,7 @@
 #include <EditorPluginSequencer/EditorPluginSequencerPCH.h>
 
+#include <EditorFramework/Assets/AssetCurator.h>
+#include <EditorFramework/EditorApp/EditorApp.h>
 #include <EditorPluginSequencer/SequenceAsset/SequenceTrackView.h>
 #include <EditorUi/Surface.h>
 #include <EditorUi/Widgets.h>
@@ -21,6 +23,24 @@ namespace
   {
     return plColorScheme::GetCategoryColor(szCategory, plColorScheme::CategoryColorUsage::OverlayIcon);
   }
+
+  /// "Open = fast", with a marker for keys that also fire when a seek jumps over them.
+  plString EventKeyLabel(plStringView sEvent)
+  {
+    plStringBuilder sName, sParameter;
+    bool bFireIfSkipped = false;
+    plSequenceEventDesc::ParseEventString(sEvent, sName, sParameter, bFireIfSkipped);
+
+    plStringBuilder sLabel = sName;
+    if (!sParameter.IsEmpty())
+      sLabel.Append(" = ", sParameter);
+    if (bFireIfSkipped)
+      sLabel.Append("  (fires on skip)");
+
+    return sLabel;
+  }
+
+  constexpr const char* s_szEventPromptLabel = "Event name. Add :value for a parameter, and start with ! to fire it even when a seek skips over it:";
 
   // menu ids of the key, clip, cut, marker and empty-lane menus
   enum MenuId : plUInt32
@@ -142,6 +162,20 @@ void plSequenceTrackView::DocumentPropertyEventHandler(const plDocumentObjectPro
   if (e.m_pObject->GetType() == plGetStaticRTTI<plSequenceMarker>() || e.m_pObject->GetType() == plGetStaticRTTI<plEventTrackControlPointData>())
   {
     Refresh();
+    return;
+  }
+
+  // A dialogue line holding for its voice takes the voice line's length whenever either changes.
+  if (e.m_pObject->GetType() == plGetStaticRTTI<plSequenceDialogueClip>() && (e.m_sProperty == "Voice" || e.m_sProperty == "HoldForVoice"))
+  {
+    const bool bHold = e.m_pObject->GetTypeAccessor().GetValue("HoldForVoice").ConvertTo<bool>();
+    const plString sVoice = e.m_pObject->GetTypeAccessor().GetValue("Voice").ConvertTo<plString>();
+    if (!bHold || sVoice.IsEmpty())
+      return;
+
+    const plUuid clipGuid = e.m_pObject->GetGuid();
+    m_Timers.Start(plTime::MakeZero(), [this, clipGuid]()
+      { FitClipToTrigger(clipGuid); });
     return;
   }
 
@@ -429,9 +463,15 @@ void plSequenceTrackView::AddCameraCuts(plUInt32 uiLane, plEngineTrackContent& r
     clip.m_fHoldUntil = ToSeconds(plMath::Max(cut.m_iStart + cut.m_iDuration, iNextStart));
     clip.m_bCanTrimStart = false;
 
-    // the blend is the overlap with the previous shot
+    // the blend is the overlap with the previous shot; the lane's two ends blend with the gameplay camera
+    const plSequenceData* pData = pDoc->GetProperties();
     if (c > 0)
       clip.m_fBlendIn = ToSeconds(plMath::Max<plInt64>(0, cuts[c - 1].m_iStart + cuts[c - 1].m_iDuration - cut.m_iStart));
+    else
+      clip.m_fBlendIn = ToSeconds(static_cast<plInt64>(pData->m_uiGameplayBlendInTicks));
+
+    if (c + 1 == cuts.GetCount())
+      clip.m_fBlendOut = ToSeconds(static_cast<plInt64>(plMath::Min(pData->m_uiGameplayBlendOutTicks, pDoc->GetDurationTicks())));
 
     // A cut whose camera cannot be resolved will not pilot and will not play; say so on the bar.
     plStringBuilder sLabel = cut.m_pObject->GetTypeAccessor().GetValue("CameraName").ConvertTo<plString>();
@@ -484,11 +524,42 @@ void plSequenceTrackView::AddClips(plUInt32 uiLane, const plSequenceModel::FlatR
     clip.m_sLabel = sFriendly.IsEmpty() ? plString("<empty>") : sFriendly;
     clip.m_Color = Mix(plEditorUi::Background(), laneColor, 0.32f);
 
-    // Audio clips draw the sample's real peak envelope over the sample's own length at the clip's
-    // speed; a payload with no decodable file keeps the plain bar.
-    if (iKind == plSequenceClipKind::AudioTrigger)
+    if (iKind == plSequenceClipKind::DialogueLine && pClip != nullptr)
     {
-      if (const auto* pPeaks = m_Waveforms.GetPeaks(sPayload))
+      // "Speaker: the line", and a warning when it is up for too short a time to be read
+      const plStringView sText = pClip->m_sText.IsEmpty() ? pClip->m_sPayload.GetView() : pClip->m_sText.GetView();
+      plStringBuilder sLabel;
+      if (!pClip->m_sSpeaker.IsEmpty())
+        sLabel.Append(pClip->m_sSpeaker, ": ");
+      sLabel.Append(sText.IsEmpty() ? plStringView("<no text>") : sText);
+
+      const double fSeconds = ToSeconds(iDuration);
+      const double fCharsPerSecond = fSeconds > 0.0 ? static_cast<double>(plStringUtils::GetCharacterCount(sText.GetStartPointer(), sText.GetEndPointer())) / fSeconds : 0.0;
+      if (fCharsPerSecond > plSequenceMaxReadingSpeed)
+      {
+        sLabel.PrependFormat("! {} cps  ", static_cast<plInt32>(plMath::Round(fCharsPerSecond)));
+        clip.m_TextColor = plEditorUi::WarningText();
+      }
+
+      clip.m_sLabel = sLabel;
+    }
+    else if (iKind == plSequenceClipKind::SubSequence && pClip != nullptr && !sFriendly.IsEmpty())
+    {
+      // what the shot plays, and how its clock maps from this one
+      plStringBuilder sLabel = sFriendly;
+      if (pClip->m_fSpeed != 1.0f)
+        sLabel.AppendFormat("  x{}", plArgF(pClip->m_fSpeed, 2));
+      if (pClip->m_uiTrimStartTicks > 0)
+        sLabel.AppendFormat("  from {}s", plArgF(ToSeconds(static_cast<plInt64>(pClip->m_uiTrimStartTicks)), 2));
+      clip.m_sLabel = sLabel;
+    }
+
+    // Audio clips draw the sample's real peak envelope over the sample's own length at the clip's
+    // speed, dialogue lines their voice line's; a payload with no decodable file keeps the plain bar.
+    const plString sWaveformTrigger = iKind == plSequenceClipKind::AudioTrigger ? sPayload : (pClip != nullptr && iKind == plSequenceClipKind::DialogueLine) ? pClip->m_sVoice : plString();
+    if (!sWaveformTrigger.IsEmpty())
+    {
+      if (const auto* pPeaks = m_Waveforms.GetPeaks(sWaveformTrigger))
       {
         const double fSpeed = plMath::Max(0.0001, pClipObj->GetTypeAccessor().GetValue("Speed").ConvertTo<double>());
         clip.m_Waveform.m_fSeconds = plMath::Max(0.0001, pPeaks->m_fDurationSeconds) / fSpeed;
@@ -530,7 +601,7 @@ void plSequenceTrackView::AddEvents(plUInt32 uiLane, const plSequenceModel::Flat
     key.m_uiLane = uiLane;
     key.m_fTime = ToSeconds(iTick);
     key.m_Color = gameplay;
-    key.m_sLabel = pCpObj->GetTypeAccessor().GetValue("Event").ConvertTo<plString>();
+    key.m_sLabel = EventKeyLabel(pCpObj->GetTypeAccessor().GetValue("Event").ConvertTo<plString>());
 
     KeyRef ref;
     ref.m_TrackGuid = row.m_ObjectGuid;
@@ -769,6 +840,10 @@ void plSequenceTrackView::OnViewEvent(const plEngineTrackViewEvent& e)
       OnKeyActivated(e.m_uiId);
       break;
 
+    case Type::ClipActivated:
+      OnClipActivated(e.m_uiId);
+      break;
+
     case Type::MarkerActivated:
     {
       plUuid markerGuid;
@@ -910,14 +985,15 @@ void plSequenceTrackView::OnAddKey(plInt32 iLane, double fTime)
   const plSequenceModel::FlatRow row = *pRow;
   const plInt64 iTick = SnapTick(ToTicks(fTime));
 
-  // Events are named, and an unnamed one fires nothing, so the name is asked for up front.
+  // Events are named, and an unnamed one fires nothing, so the name is asked for up front. The row is
+  // the sequence's event track or a binding's, whose keys go to the bound object.
   if (row.IsEventLane())
   {
     bool bOk = false;
-    const plString sName = plEnginePrompt::GetText("Add Event", "Event name:", {}, &bOk);
+    const plString sName = plEnginePrompt::GetText("Add Event", s_szEventPromptLabel, {}, &bOk);
     if (bOk && !sName.IsEmpty())
     {
-      const plUInt64 uiKey = IdOf(pDoc->InsertEventTrackCpAt(iTick, sName));
+      const plUInt64 uiKey = IdOf(pDoc->InsertEventTrackCpAt(row.m_ObjectGuid, iTick, sName));
       SelectKeyIds(plMakeArrayPtr(&uiKey, 1));
     }
     return;
@@ -978,6 +1054,34 @@ void plSequenceTrackView::OnKeyActivated(plUInt64 uiKey)
     EditColorKey(key.m_TrackGuid, key.m_iTick);
   else if (GetDocument()->GetObjectManager()->GetObject(key.m_CpGuid) != nullptr && GetDocument()->GetObjectManager()->GetObject(key.m_CpGuid)->GetTypeAccessor().GetValue("Event").IsA<plString>())
     RenameEvent(key);
+}
+
+void plSequenceTrackView::OnClipActivated(plUInt64 uiClip)
+{
+  ClipRef clip;
+  if (!m_Clips.TryGetValue(uiClip, clip) || clip.m_bCut)
+    return;
+
+  // Double-clicking a shot opens the sequence it plays, the way a prefab opens from the scene.
+  const plSequenceClip* pClip = GetDocument()->GetClip(clip.m_Guid);
+  if (pClip == nullptr || pClip->m_Kind != plSequenceClipKind::SubSequence || pClip->m_sPayload.IsEmpty())
+    return;
+
+  plString sPath;
+  {
+    const auto pSubAsset = plAssetCurator::GetSingleton()->FindSubAsset(pClip->m_sPayload);
+    if (!pSubAsset.isValid() || pSubAsset->m_pAssetInfo == nullptr)
+    {
+      plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("The shot's sequence asset could not be found."), plTime::MakeFromSeconds(4));
+      return;
+    }
+
+    sPath = pSubAsset->m_pAssetInfo->m_Path.GetAbsolutePath();
+  }
+
+  // a new document frame subscribes to the platform events this click is being dispatched by; open after it
+  plEditorUiRuntime::RunAfterFrame([sPath]()
+    { plEditorApp::GetSingleton()->OpenDocument(sPath, plDocumentFlags::RequestWindow | plDocumentFlags::AddToRecentFilesList); });
 }
 
 void plSequenceTrackView::OnContextMenu(const plEngineTrackViewEvent& e)
@@ -1387,7 +1491,7 @@ void plSequenceTrackView::PasteKeysAtPlayhead()
       continue;
 
     const plInt64 iTick = iBase + copied.m_iOffsetTicks;
-    const plUuid cpGuid = copied.m_bIsEvent ? pDoc->InsertEventTrackCpAt(iTick, copied.m_sEvent) : pDoc->InsertCurveCpAt(copied.m_TrackGuid, iTick, copied.m_fValue);
+    const plUuid cpGuid = copied.m_bIsEvent ? pDoc->InsertEventTrackCpAt(copied.m_TrackGuid, iTick, copied.m_sEvent) : pDoc->InsertCurveCpAt(copied.m_TrackGuid, iTick, copied.m_fValue);
     if (cpGuid.IsValid())
       pasted.PushBack(IdOf(cpGuid));
   }
@@ -1457,7 +1561,7 @@ void plSequenceTrackView::RenameEvent(const KeyRef& key)
   const plString sCurrent = pCpObj->GetTypeAccessor().GetValue("Event").ConvertTo<plString>();
 
   bool bOk = false;
-  const plString sName = plEnginePrompt::GetText("Rename Event", "Event name:", sCurrent, &bOk);
+  const plString sName = plEnginePrompt::GetText("Edit Event", s_szEventPromptLabel, sCurrent, &bOk);
   if (!bOk || sName.IsEmpty())
     return;
 
@@ -1480,7 +1584,10 @@ void plSequenceTrackView::FitClipToTrigger(const plUuid& clipGuid)
   if (pClip == nullptr || pDoc->GetObjectManager()->GetObject(clipGuid) == nullptr)
     return;
 
-  const auto* pPeaks = m_Waveforms.GetPeaks(pClip->m_sPayload);
+  // a dialogue line fits its voice line, an audio clip its trigger
+  const plString& sTrigger = pClip->m_Kind == plSequenceClipKind::DialogueLine ? pClip->m_sVoice : pClip->m_sPayload;
+
+  const auto* pPeaks = m_Waveforms.GetPeaks(sTrigger);
   if (pPeaks == nullptr || pPeaks->m_fDurationSeconds <= 0.0)
   {
     plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("That trigger does not resolve to a decodable sample."), plTime::MakeFromSeconds(4));
@@ -1488,7 +1595,7 @@ void plSequenceTrackView::FitClipToTrigger(const plUuid& clipGuid)
   }
 
   plCommandHistory* pHistory = pDoc->GetCommandHistory();
-  pHistory->StartTransaction("Fit Clip to Trigger");
+  pHistory->StartTransaction(pClip->m_Kind == plSequenceClipKind::DialogueLine ? "Hold Line for Voice" : "Fit Clip to Trigger");
 
   plSetObjectPropertyCommand cmd;
   cmd.m_Object = clipGuid;

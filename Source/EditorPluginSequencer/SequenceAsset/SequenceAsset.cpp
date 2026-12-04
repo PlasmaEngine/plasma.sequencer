@@ -69,12 +69,29 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceAnimationClip, 1, plRTTIDefaultAllocat
 }
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
-PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceSubSequenceClip, 1, plRTTIDefaultAllocator<plSequenceSubSequenceClip>)
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceSubSequenceClip, 2, plRTTIDefaultAllocator<plSequenceSubSequenceClip>)
 {
   PL_BEGIN_PROPERTIES
   {
     PL_ACCESSOR_PROPERTY("Sequence", GetPayload, SetPayload)
-      ->AddAttributes(new plAssetBrowserAttribute("CompatibleAsset_Sequence"), new plGroupAttribute("Sub-Sequence", 1.0f)),
+      ->AddAttributes(new plAssetBrowserAttribute("CompatibleAsset_Sequence"), new plGroupAttribute("Shot", 1.0f)),
+    // shot time = (time into the clip) x Speed + TrimStart
+    PL_ACCESSOR_PROPERTY("TrimStartTicks", GetTrimStartTicks, SetTrimStartTicks),
+  }
+  PL_END_PROPERTIES;
+}
+PL_END_DYNAMIC_REFLECTED_TYPE;
+
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceDialogueClip, 1, plRTTIDefaultAllocator<plSequenceDialogueClip>)
+{
+  PL_BEGIN_PROPERTIES
+  {
+    PL_ACCESSOR_PROPERTY("Speaker", GetSpeaker, SetSpeaker)->AddAttributes(new plGroupAttribute("Line", 1.0f)),
+    // Looked up in the project's translations at runtime; Text is shown when it has none.
+    PL_ACCESSOR_PROPERTY("TextKey", GetPayload, SetPayload),
+    PL_ACCESSOR_PROPERTY("Text", GetText, SetText),
+    PL_ACCESSOR_PROPERTY("Voice", GetVoice, SetVoice)->AddAttributes(new plDynamicStringEnumAttribute("AudioSystem.Trigger")),
+    PL_ACCESSOR_PROPERTY("HoldForVoice", GetHoldForVoice, SetHoldForVoice)->AddAttributes(new plDefaultValueAttribute(true)),
   }
   PL_END_PROPERTIES;
 }
@@ -89,6 +106,8 @@ const plRTTI* plSequenceClipTypeForKind(plSequenceClipKind::Enum kind)
       return plGetStaticRTTI<plSequenceAnimationClip>();
     case plSequenceClipKind::SubSequence:
       return plGetStaticRTTI<plSequenceSubSequenceClip>();
+    case plSequenceClipKind::DialogueLine:
+      return plGetStaticRTTI<plSequenceDialogueClip>();
     case plSequenceClipKind::AudioTrigger:
     default:
       return plGetStaticRTTI<plSequenceAudioClip>();
@@ -96,7 +115,7 @@ const plRTTI* plSequenceClipTypeForKind(plSequenceClipKind::Enum kind)
 }
 
 // clang-format off
-PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceBinding, 1, plRTTIDefaultAllocator<plSequenceBinding>)
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceBinding, 2, plRTTIDefaultAllocator<plSequenceBinding>)
 {
   PL_BEGIN_PROPERTIES
   {
@@ -105,6 +124,7 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceBinding, 1, plRTTIDefaultAllocator<plS
     PL_ARRAY_MEMBER_PROPERTY("Tracks", m_Tracks)->AddFlags(plPropertyFlags::PointerOwner),
     PL_ARRAY_MEMBER_PROPERTY("Clips", m_Clips)->AddFlags(plPropertyFlags::PointerOwner),
     PL_ARRAY_MEMBER_PROPERTY("ClipLanes", m_ClipLanes),
+    PL_MEMBER_PROPERTY("EventTrack", m_EventTrack)->AddAttributes(new plHiddenAttribute()),
   }
   PL_END_PROPERTIES;
 }
@@ -134,7 +154,7 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceMarker, 1, plRTTIDefaultAllocator<plSe
 }
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
-PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceData, 1, plRTTIDefaultAllocator<plSequenceData>)
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceData, 2, plRTTIDefaultAllocator<plSequenceData>)
 {
   PL_BEGIN_PROPERTIES
   {
@@ -146,6 +166,10 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceData, 1, plRTTIDefaultAllocator<plSequ
     PL_ARRAY_MEMBER_PROPERTY("ClipLanes", m_ClipLanes),
     PL_ARRAY_MEMBER_PROPERTY("Markers", m_Markers)->AddFlags(plPropertyFlags::PointerOwner),
     PL_MEMBER_PROPERTY("EventTrack", m_EventTrack),
+    // the ends of the Camera Cuts lane: from the player's camera into the first cut, and back
+    PL_MEMBER_PROPERTY("GameplayBlendInTicks", m_uiGameplayBlendInTicks)->AddAttributes(new plGroupAttribute("Gameplay Camera")),
+    PL_MEMBER_PROPERTY("GameplayBlendOutTicks", m_uiGameplayBlendOutTicks),
+    PL_ENUM_MEMBER_PROPERTY("GameplayBlendCurve", plSequenceBlendCurve, m_GameplayBlendCurve),
   }
   PL_END_PROPERTIES;
 }
@@ -686,6 +710,60 @@ void plSequenceAssetDocument::ApplyAnimation()
 
   UpdateClipPreview();
   SendPreviewTime();
+  SendSubtitlePreview();
+}
+
+void plSequenceAssetDocument::SendSubtitlePreview()
+{
+  if (GetEditorEngineConnection() == nullptr)
+    return;
+
+  const plInt64 iTick = (plInt64)EffectiveTick();
+  const plSequenceData* pData = GetProperties();
+
+  // The line on screen at the playhead, sequence-level or on a binding. The latest-starting one wins
+  // when two overlap, which is what the runtime ends up showing too.
+  const plSequenceClip* pLine = nullptr;
+  auto consider = [&](const plDynamicArray<plSequenceClip*>& clips)
+  {
+    for (const plSequenceClip* pClip : clips)
+    {
+      if (pClip->m_Kind != plSequenceClipKind::DialogueLine)
+        continue;
+
+      const plInt64 iStart = (plInt64)pClip->m_uiStartTick;
+      if (iTick < iStart || iTick >= iStart + (plInt64)pClip->m_uiDurationTicks)
+        continue;
+
+      if (pLine == nullptr || pClip->m_uiStartTick > pLine->m_uiStartTick)
+        pLine = pClip;
+    }
+  };
+
+  consider(pData->m_Clips);
+  for (const plSequenceBinding* pBinding : pData->m_Bindings)
+    consider(pBinding->m_Clips);
+
+  plStringBuilder sValue;
+  if (pLine != nullptr)
+  {
+    const plStringView sText = pLine->m_sText.IsEmpty() ? pLine->m_sPayload.GetView() : pLine->m_sText.GetView();
+    if (pLine->m_sSpeaker.IsEmpty())
+      sValue = sText;
+    else
+      sValue.Set(pLine->m_sSpeaker, ": ", sText);
+  }
+
+  if (sValue == m_sLastSubtitlePreview)
+    return;
+
+  m_sLastSubtitlePreview = sValue;
+
+  plDocumentConfigMsgToEngine msg;
+  msg.m_DocumentGuid = GetGuid();
+  msg.m_sWhatToDo = "SequenceSubtitlePreview";
+  msg.m_sValue = sValue;
+  GetEditorEngineConnection()->SendMessage(&msg);
 }
 
 void plSequenceAssetDocument::SendPreviewTime()
@@ -739,7 +817,17 @@ void plSequenceAssetDocument::UpdateClipPreview()
         continue;
 
       const plSequenceClip* pClip = GetClip(clipGuid.Get<plUuid>());
-      if (pClip == nullptr || pClip->m_Kind != plSequenceClipKind::AudioTrigger || pClip->m_sPayload.IsEmpty())
+      if (pClip == nullptr)
+        continue;
+
+      // audio clips play their trigger, dialogue lines their voice line
+      plStringView sTrigger;
+      if (pClip->m_Kind == plSequenceClipKind::AudioTrigger)
+        sTrigger = pClip->m_sPayload;
+      else if (pClip->m_Kind == plSequenceClipKind::DialogueLine)
+        sTrigger = pClip->m_sVoice;
+
+      if (sTrigger.IsEmpty())
         continue;
 
       const plInt64 iStart = (plInt64)pClip->m_uiStartTick;
@@ -748,7 +836,7 @@ void plSequenceAssetDocument::UpdateClipPreview()
       if (iTick >= iStart && iTick < iEnd)
       {
         wanted.Insert(clipGuid.Get<plUuid>());
-        payloads[clipGuid.Get<plUuid>()] = pClip->m_sPayload;
+        payloads[clipGuid.Get<plUuid>()] = sTrigger;
         owners[clipGuid.Get<plUuid>()] = bindingGuid;
       }
     }
@@ -1818,8 +1906,9 @@ plUuid plSequenceAssetDocument::AddClip(const plUuid& bindingGuid, plSequenceCli
   // The concrete type carries the payload property, named and attributed for this kind.
   const plRTTI* pClipType = plSequenceClipTypeForKind(kind);
   const char* szPayloadProperty = (kind == plSequenceClipKind::AnimationClip) ? "Clip"
-                                  : (kind == plSequenceClipKind::SubSequence) ? "Sequence"
-                                                                             : "PlayTrigger";
+                                  : (kind == plSequenceClipKind::SubSequence)  ? "Sequence"
+                                  : (kind == plSequenceClipKind::DialogueLine) ? "TextKey"
+                                                                               : "PlayTrigger";
 
   plUuid clipGuid;
   PL_VERIFY(acc.AddObjectByName(pBindingObj, "Clips", -1, pClipType, clipGuid).Succeeded(), "");
@@ -1844,9 +1933,37 @@ const plDocumentObject* plSequenceAssetDocument::GetEventTrackObject() const
   return GetObjectManager()->GetObject(guid.Get<plUuid>());
 }
 
+const plDocumentObject* plSequenceAssetDocument::GetBindingEventTrackObject(const plUuid& bindingGuid) const
+{
+  const plDocumentObject* pBindingObj = GetObjectManager()->GetObject(bindingGuid);
+  if (pBindingObj == nullptr || pBindingObj->GetType() != plGetStaticRTTI<plSequenceBinding>())
+    return nullptr;
+
+  const plVariant guid = pBindingObj->GetTypeAccessor().GetValue("EventTrack");
+  if (!guid.IsA<plUuid>())
+    return nullptr;
+
+  return GetObjectManager()->GetObject(guid.Get<plUuid>());
+}
+
+void plSequenceAssetDocument::AddEventLane(const plUuid& bindingGuid)
+{
+  // The Events lane is listed with the clip lanes, under a value no clip kind uses.
+  AddClipLane(bindingGuid, static_cast<plSequenceClipKind::Enum>(plSequenceEventLaneMarker));
+}
+
 plUuid plSequenceAssetDocument::InsertEventTrackCpAt(plInt64 iTickX, const char* szValue)
 {
   const plDocumentObject* pTrackObj = GetEventTrackObject();
+  if (pTrackObj == nullptr)
+    return plUuid();
+
+  return InsertEventTrackCpAt(pTrackObj->GetGuid(), iTickX, szValue);
+}
+
+plUuid plSequenceAssetDocument::InsertEventTrackCpAt(const plUuid& eventTrackGuid, plInt64 iTickX, const char* szValue)
+{
+  const plDocumentObject* pTrackObj = GetObjectManager()->GetObject(eventTrackGuid);
   if (pTrackObj == nullptr)
     return plUuid();
 
@@ -2133,6 +2250,48 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
   plSequenceResourceDescriptor descriptor;
   descriptor.m_uiFramesPerSecond = pData->m_uiFramesPerSecond;
   descriptor.m_uiDurationTicks = pData->m_uiDurationTicks;
+  descriptor.m_uiGameplayBlendInTicks = pData->m_uiGameplayBlendInTicks;
+  descriptor.m_uiGameplayBlendOutTicks = pData->m_uiGameplayBlendOutTicks;
+  descriptor.m_GameplayBlendCurve = pData->m_GameplayBlendCurve;
+
+  auto fillClip = [](const plSequenceClip* pClip, plSequenceClipDesc& out_desc)
+  {
+    out_desc.m_Kind = pClip->m_Kind;
+    out_desc.m_sPayload = pClip->m_sPayload;
+    out_desc.m_sStopPayload = pClip->m_sStopPayload;
+    out_desc.m_uiStartTick = pClip->m_uiStartTick;
+    out_desc.m_uiDurationTicks = pClip->m_uiDurationTicks;
+    out_desc.m_fSpeed = pClip->m_fSpeed;
+    out_desc.m_uiBlendInTicks = pClip->m_uiBlendInTicks;
+    out_desc.m_uiBlendOutTicks = pClip->m_uiBlendOutTicks;
+    out_desc.m_uiTrimStartTicks = pClip->m_uiTrimStartTicks;
+    out_desc.m_sSpeaker = pClip->m_sSpeaker;
+    out_desc.m_sText = pClip->m_sText;
+    out_desc.m_sVoice = pClip->m_sVoice;
+  };
+
+  // Event keys are stored as event strings ("!Name:Parameter"); the runtime gets them parsed.
+  auto fillEvents = [](const plEventTrackData& track, plDynamicArray<plSequenceEventDesc>& out_events)
+  {
+    for (const plEventTrackControlPointData& cp : track.m_ControlPoints)
+    {
+      plStringBuilder sName, sParameter;
+      bool bFireIfSkipped = false;
+      plSequenceEventDesc::ParseEventString(cp.m_sEvent.GetView(), sName, sParameter, bFireIfSkipped);
+
+      if (sName.IsEmpty())
+        continue;
+
+      plSequenceEventDesc& e = out_events.ExpandAndGetRef();
+      e.m_sName.Assign(sName);
+      e.m_sParameter = sParameter;
+      e.m_bFireIfSkipped = bFireIfSkipped;
+      e.m_uiTick = (plUInt64)plMath::Max<plInt64>(0, cp.m_iTick);
+    }
+
+    out_events.Sort([](const plSequenceEventDesc& lhs, const plSequenceEventDesc& rhs) -> bool
+      { return lhs.m_uiTick < rhs.m_uiTick; });
+  };
 
   for (const plSequenceBinding* pBinding : pData->m_Bindings)
   {
@@ -2163,16 +2322,10 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
 
     for (const plSequenceClip* pClip : pBinding->m_Clips)
     {
-      plSequenceClipDesc& clipDesc = bindingDesc.m_Clips.ExpandAndGetRef();
-      clipDesc.m_Kind = pClip->m_Kind;
-      clipDesc.m_sPayload = pClip->m_sPayload;
-      clipDesc.m_sStopPayload = pClip->m_sStopPayload;
-      clipDesc.m_uiStartTick = pClip->m_uiStartTick;
-      clipDesc.m_uiDurationTicks = pClip->m_uiDurationTicks;
-      clipDesc.m_fSpeed = pClip->m_fSpeed;
-      clipDesc.m_uiBlendInTicks = pClip->m_uiBlendInTicks;
-      clipDesc.m_uiBlendOutTicks = pClip->m_uiBlendOutTicks;
+      fillClip(pClip, bindingDesc.m_Clips.ExpandAndGetRef());
     }
+
+    fillEvents(pBinding->m_EventTrack, bindingDesc.m_Events);
 
     // the runtime walks these in order to decide what should be playing
     bindingDesc.m_Clips.Sort([](const plSequenceClipDesc& lhs, const plSequenceClipDesc& rhs) -> bool
@@ -2209,15 +2362,7 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
 
   for (const plSequenceClip* pClip : pData->m_Clips)
   {
-    plSequenceClipDesc& clipDesc = descriptor.m_Clips.ExpandAndGetRef();
-    clipDesc.m_Kind = pClip->m_Kind;
-    clipDesc.m_sPayload = pClip->m_sPayload;
-    clipDesc.m_sStopPayload = pClip->m_sStopPayload;
-    clipDesc.m_uiStartTick = pClip->m_uiStartTick;
-    clipDesc.m_uiDurationTicks = pClip->m_uiDurationTicks;
-    clipDesc.m_fSpeed = pClip->m_fSpeed;
-    clipDesc.m_uiBlendInTicks = pClip->m_uiBlendInTicks;
-    clipDesc.m_uiBlendOutTicks = pClip->m_uiBlendOutTicks;
+    fillClip(pClip, descriptor.m_Clips.ExpandAndGetRef());
   }
 
   descriptor.m_Clips.Sort([](const plSequenceClipDesc& lhs, const plSequenceClipDesc& rhs) -> bool
@@ -2227,7 +2372,7 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
   descriptor.m_CameraCuts.Sort([](const plSequenceCameraCutDesc& lhs, const plSequenceCameraCutDesc& rhs) -> bool
     { return lhs.m_uiStartTick < rhs.m_uiStartTick; });
 
-  pData->m_EventTrack.ConvertToRuntimeData(descriptor.m_EventTrack);
+  fillEvents(pData->m_EventTrack, descriptor.m_Events);
 
   descriptor.Save(stream);
   return plTransformStatus(PL_SUCCESS);

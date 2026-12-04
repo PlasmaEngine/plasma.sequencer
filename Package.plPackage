@@ -13,7 +13,7 @@ PackageInfo
 	// 0.x while the tool is under construction: P0 is the asset-type skeleton.
 	// 1.0.0 when the P1 core editor (tracks, timeline, preview playback) lands.
 	string %Id{"plasma.sequencer"}
-	string %Version{"0.4.0"}
+	string %Version{"0.5.0"}
 	string %Publisher{"PlasmaTechnology"}
 	string %License{"MIT"}
 	string %Homepage{"https://plasmagameengine.com"}
@@ -33,7 +33,7 @@ PackageInfo
 	string %Category{"Tools"}
 	string %Description{"Multi-object cinematic timeline for building in-game cutscenes: a Sequence asset whose tracks animate transforms and component properties of many scene objects, cut between cameras, and trigger events, animation clips and audio - with editor preview and a runtime player component.
 
-Currently a work-in-progress skeleton: the Sequence asset type, an empty timeline panel and the runtime resource/player stubs. Track editing lands in the next milestone."}
+Track types: Camera Cuts (with blends from and back to the gameplay camera), Dialogue (subtitled lines with voice), Shots (sub-sequences on the parent's clock), Events (with parameters, per sequence or per object), Audio, Transform, Property, Colour and Animation."}
 	string %Icon{"Branding/SequencerIcon.png"}
 	string %Banner{"Branding/SequencerBanner.png"}
 

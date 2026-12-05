@@ -2,6 +2,7 @@
 
 #include <Core/ResourceManager/ResourceManager.h>
 #include <Foundation/Configuration/Startup.h>
+#include <SequencerPlugin/Capture/SequenceRenderHost.h>
 #include <SequencerPlugin/Resources/SequenceResource.h>
 
 // clang-format off
@@ -30,10 +31,12 @@ PL_BEGIN_SUBSYSTEM_DECLARATION(GameEngine, SequencerPlugin)
 
   ON_HIGHLEVELSYSTEMS_STARTUP
   {
+    plSequenceRenderHost::InstallIfRequested();
   }
 
   ON_HIGHLEVELSYSTEMS_SHUTDOWN
   {
+    plSequenceRenderHost::Uninstall();
   }
 
 PL_END_SUBSYSTEM_DECLARATION;

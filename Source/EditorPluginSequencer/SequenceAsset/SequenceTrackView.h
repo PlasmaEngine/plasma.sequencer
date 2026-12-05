@@ -204,4 +204,26 @@ private:
   plHybridArray<CopiedKey, 16> m_Clipboard;
 
   plEditorUiTimerGroup m_Timers; ///< work that waits until the current transaction is over
+
+  // Clip editing on the selected clip. Each is one undo step and does nothing on a camera cut or a locked row.
+  bool GetSelectedClip(ClipRef& out_clip) const;
+  void SplitSelectedClip();
+  void DuplicateSelectedClip();
+  void RippleDeleteSelectedClip();
+  void ToggleSelectedClipMute();
+  void CopySelectedClip();
+
+  /// Pastes the copied clip at a tick: onto the selected clip lane when it is of the clip's kind, else onto the
+  /// binding (or the sequence) the clip was copied from.
+  void PasteClipAt(plInt64 iTick);
+
+  /// Moves the playhead to the previous or next key. With a track row selected only its keys count, otherwise every
+  /// key, clip edge, cut and marker does.
+  void JumpToNeighbourKey(bool bForward);
+
+  /// Sets the start or the end of the playback range, which the ruler shows as the IN and OUT markers.
+  void SetRangeEdge(bool bStart, plInt64 iTick);
+
+  plUuid m_ClipCopyOwner;        ///< the binding, or the sequence's own object, the copied clip came from
+  bool m_bClipCopiedLast = false; ///< Ctrl+V pastes the clip rather than the copied keys
 };

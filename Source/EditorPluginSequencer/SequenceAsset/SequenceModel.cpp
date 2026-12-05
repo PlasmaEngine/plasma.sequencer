@@ -149,6 +149,28 @@ namespace
     return s;
   }
 
+  /// Adds "muted", "solo" and "locked" to a row's sub-text, so the flags can be read off the outliner.
+  plString WithFlagTags(plStringView sSubText, bool bMuted, bool bSolo, bool bLocked)
+  {
+    plStringBuilder s = sSubText;
+
+    auto add = [&](const char* szTag)
+    {
+      if (!s.IsEmpty())
+        s.Append(" \xC2\xB7 ");
+      s.Append(szTag);
+    };
+
+    if (bMuted)
+      add("muted");
+    if (bSolo)
+      add("solo");
+    if (bLocked)
+      add("locked");
+
+    return s;
+  }
+
   /// "3 cuts", or szNone without any.
   plString CountLabel(plInt32 iCount, const char* szNone, const char* szUnit)
   {
@@ -174,6 +196,13 @@ plSequenceModel::~plSequenceModel()
 {
   m_pDocument->GetObjectManager()->m_StructureEvents.RemoveEventHandler(plMakeDelegate(&plSequenceModel::DocumentStructureEventHandler, this));
   m_pDocument->GetObjectManager()->m_PropertyEvents.RemoveEventHandler(plMakeDelegate(&plSequenceModel::DocumentPropertyEventHandler, this));
+}
+
+plUuid plSequenceModel::FolderGuid(plStringView sFolder)
+{
+  plStringBuilder s;
+  s.Set("SequenceFolder/", sFolder);
+  return plUuid::MakeStableUuidFromString(s);
 }
 
 void plSequenceModel::Broadcast(plSequenceModelEvent::Type type)
@@ -340,7 +369,13 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
     laneNode.m_sDisplay = plStringBuilder(szDisplayPrefix, NameForType(&type));
     laneNode.m_Color = ColorForType(&type);
     laneNode.m_sIconPath = IconForType(&type);
-    laneNode.m_sSubText = CountLabel(iClipsPerKind[k], "empty", kind == plSequenceClipKind::DialogueLine ? "lines" : kind == plSequenceClipKind::SubSequence ? "shots" : "clips");
+    laneNode.m_sSubText = CountLabel(iClipsPerKind[k], "empty", kind == plSequenceClipKind::DialogueLine ? "lines" : kind == plSequenceClipKind::SubSequence ? "shots" : kind == plSequenceClipKind::Activation ? "spans" : "clips");
+
+    if (iParentNode >= 0)
+    {
+      laneNode.m_bMuted = m_Nodes[iParentNode].m_bMuted;
+      laneNode.m_bLocked = m_Nodes[iParentNode].m_bLocked;
+    }
   }
 
   // A binding's Events lane: its keys are sent to the bound object. Shown once asked for, or once it
@@ -360,6 +395,8 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
       eventNode.m_Color = ColorForType(pType);
       eventNode.m_sIconPath = IconForType(pType);
       eventNode.m_sSubText = CountLabel(iEventCount, "sent to this object", "events");
+      eventNode.m_bMuted = m_Nodes[iParentNode].m_bMuted;
+      eventNode.m_bLocked = m_Nodes[iParentNode].m_bLocked;
     }
   }
 }
@@ -406,8 +443,54 @@ void plSequenceModel::RebuildModel()
   // cuts, because they belong to the sequence rather than to any one object in it.
   AddClipLaneNodes(pPropObj, -1, "");
 
+  // Fade, time dilation and console variable tracks: curves that belong to the sequence. Each is an ordinary curve
+  // track row, so keys, the curve view and copy / paste treat it like any other.
+  const plInt32 iGlobalCount = pPropObj->GetTypeAccessor().GetCount("GlobalTracks");
+  for (plInt32 t = 0; t < iGlobalCount; ++t)
+  {
+    const plVariant trackGuidVar = pPropObj->GetTypeAccessor().GetValue("GlobalTracks", t);
+    if (!trackGuidVar.IsA<plUuid>())
+      continue;
+
+    const plDocumentObject* pTrackObj = m_pDocument->GetObjectManager()->GetObject(trackGuidVar.Get<plUuid>());
+    if (pTrackObj == nullptr)
+      continue;
+
+    const plInt64 iKind = pTrackObj->GetTypeAccessor().GetValue("GlobalKind").ConvertTo<plInt64>();
+    const plString sName = pTrackObj->GetTypeAccessor().GetValue("GlobalName").ConvertTo<plString>();
+    const bool bMuted = pTrackObj->GetTypeAccessor().GetValue("Muted").ConvertTo<bool>();
+    const bool bLocked = pTrackObj->GetTypeAccessor().GetValue("Locked").ConvertTo<bool>();
+
+    const plSequenceTrackLane lane = iKind == plSequenceGlobalTrackKind::TimeDilation      ? plSequenceTrackLane::TimeDilation
+                                     : iKind == plSequenceGlobalTrackKind::ConsoleVariable ? plSequenceTrackLane::ConsoleVariable
+                                                                                           : plSequenceTrackLane::Fade;
+    const plSequenceTrackType* pType = plSequenceTrackTypes::FindLaneType(lane);
+
+    Node& trackNode = m_Nodes[AddNode(-1, RowKind::Track)];
+    trackNode.m_ObjectGuid = pTrackObj->GetGuid();
+    trackNode.m_sDisplay = NameForType(pType);
+    trackNode.m_Color = ColorForType(pType);
+    trackNode.m_sIconPath = IconForType(pType);
+    trackNode.m_bGlobalTrack = true;
+    trackNode.m_bMuted = bMuted;
+    trackNode.m_bLocked = bLocked;
+
+    plString sWhat;
+    if (iKind == plSequenceGlobalTrackKind::ConsoleVariable)
+      sWhat = sName.IsEmpty() ? plString("<no variable>") : sName;
+    else if (iKind == plSequenceGlobalTrackKind::TimeDilation)
+      sWhat = "world speed";
+    else
+      sWhat = "0 clear, 1 covered";
+
+    trackNode.m_sSubText = WithFlagTags(sWhat, bMuted, false, bLocked);
+  }
+
   // Walk the document objects (not the native mirror) so nodes carry command-addressable guids.
   const plInt32 iBindingCount = pPropObj->GetTypeAccessor().GetCount("Bindings");
+
+  // A folder exists while a binding names it, and sits where its first binding does.
+  plMap<plString, plInt32> folders;
 
   for (plInt32 b = 0; b < iBindingCount; ++b)
   {
@@ -419,10 +502,38 @@ void plSequenceModel::RebuildModel()
     if (pBindingObj == nullptr)
       continue;
 
-    const plInt32 iBindingNode = AddNode(-1, RowKind::Binding);
+    plInt32 iFolderNode = -1;
+    const plString sFolder = pBindingObj->GetTypeAccessor().GetValue("Folder").ConvertTo<plString>();
+    if (!sFolder.IsEmpty())
+    {
+      auto itFolder = folders.Find(sFolder);
+      if (!itFolder.IsValid())
+      {
+        const plInt32 iNode = AddNode(-1, RowKind::Folder);
+        Node& folderNode = m_Nodes[iNode];
+        folderNode.m_ObjectGuid = FolderGuid(sFolder);
+        folderNode.m_sDisplay = sFolder;
+        folderNode.m_Color = CategoryColor("Utilities");
+        folderNode.m_sIconPath = plEditorUi::IconPath(plEditorUi::Icon::Folder);
+
+        itFolder = folders.Insert(sFolder, iNode);
+      }
+
+      iFolderNode = itFolder.Value();
+    }
+
+    const bool bBindingMuted = pBindingObj->GetTypeAccessor().GetValue("Muted").ConvertTo<bool>();
+    const bool bBindingLocked = pBindingObj->GetTypeAccessor().GetValue("Locked").ConvertTo<bool>();
+    const bool bBindingSolo = pBindingObj->GetTypeAccessor().GetValue("Solo").ConvertTo<bool>();
+    const bool bSpawned = !pBindingObj->GetTypeAccessor().GetValue("SpawnPrefab").ConvertTo<plString>().IsEmpty();
+
+    const plInt32 iBindingNode = AddNode(iFolderNode, RowKind::Binding);
     {
       Node& bindingNode = m_Nodes[iBindingNode];
       bindingNode.m_ObjectGuid = pBindingObj->GetGuid();
+      bindingNode.m_bMuted = bBindingMuted;
+      bindingNode.m_bLocked = bBindingLocked;
+      bindingNode.m_bSolo = bBindingSolo;
 
       const plVariant name = pBindingObj->GetTypeAccessor().GetValue("Name");
       const plVariant path = pBindingObj->GetTypeAccessor().GetValue("ObjectPath");
@@ -433,7 +544,9 @@ void plSequenceModel::RebuildModel()
 
       // A binding that resolves to nothing animates nothing, in the editor and at runtime alike.
       // Saying so here is the difference between a silent cutscene and an obvious broken row.
-      bindingNode.m_bUnresolved = pBoundObj == nullptr;
+      // A spawnable binding has no object until the sequence plays: the player creates its prefab then. Without a
+      // stand-in of that name in the scene it previews nothing, which is not a fault.
+      bindingNode.m_bUnresolved = pBoundObj == nullptr && !bSpawned;
 
       if (bindingNode.m_bUnresolved)
       {
@@ -443,9 +556,11 @@ void plSequenceModel::RebuildModel()
       }
       else
       {
-        bindingNode.m_sSubText = sPath;
+        bindingNode.m_sSubText = bSpawned ? plString(plStringBuilder("spawned \xC2\xB7 ", sPath)) : sPath;
         bindingNode.m_Color = CategoryColor("Animation");
       }
+
+      bindingNode.m_sSubText = WithFlagTags(bindingNode.m_sSubText, bBindingMuted, bBindingSolo, bBindingLocked);
 
       // what the bound object actually is, at a glance
       bindingNode.m_sIconPath = IconForBoundObject(pBoundObj);
@@ -520,6 +635,21 @@ void plSequenceModel::RebuildModel()
       trackNode.m_iAxis = iAxis;
       if (iAxis < 0)
         trackNode.m_sIconPath = IconForTrack(sComponent, iTarget);
+
+      const bool bTrackMuted = pTrackObj->GetTypeAccessor().GetValue("Muted").ConvertTo<bool>();
+      const bool bTrackLocked = pTrackObj->GetTypeAccessor().GetValue("Locked").ConvertTo<bool>();
+      trackNode.m_bMuted = bTrackMuted || bBindingMuted;
+      trackNode.m_bLocked = bTrackLocked || bBindingLocked;
+      trackNode.m_sSubText = WithFlagTags(trackNode.m_sSubText, bTrackMuted, false, bTrackLocked);
+
+      // a vector group is muted or locked as far as all of its axes are
+      if (iAxis >= 0)
+      {
+        Node& group = m_Nodes[iParentNode];
+        const bool bFirstAxis = group.m_AxisTracks.GetCount() == 1;
+        group.m_bMuted = bFirstAxis ? trackNode.m_bMuted : (group.m_bMuted && trackNode.m_bMuted);
+        group.m_bLocked = bFirstAxis ? trackNode.m_bLocked : (group.m_bLocked && trackNode.m_bLocked);
+      }
     }
 
     // A group's sub-text says which axes it actually holds, so a partially keyed vector is obvious.

@@ -1,15 +1,18 @@
 #include <SequencerPlugin/SequencerPluginPCH.h>
 
 #include <AudioSystem/Components/AudioTriggerComponent.h>
+#include <Core/Prefabs/PrefabResource.h>
 #include <Core/WorldSerializer/WorldReader.h>
 #include <Core/WorldSerializer/WorldWriter.h>
+#include <Foundation/Configuration/CVar.h>
+#include <Foundation/Math/Rect.h>
 #include <Foundation/Reflection/ReflectionUtils.h>
 #include <Foundation/Strings/TranslationLookup.h>
-#include <GameEngine/Animation/Skeletal/SimpleAnimationComponent.h>
 #include <RendererCore/Components/CameraComponent.h>
 #include <RendererCore/Debug/DebugRenderer.h>
 #include <RendererCore/RenderWorld/RenderWorld.h>
 #include <SequencerPlugin/Components/SequencePlayerComponent.h>
+#include <SequencerPlugin/Playback/SequenceClipEval.h>
 
 // clang-format off
 PL_IMPLEMENT_MESSAGE_TYPE(plMsgSequenceFinished);
@@ -45,7 +48,30 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plMsgSequenceSubtitle, 1, plRTTIDefaultAllocator
 }
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
-PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 3, plComponentMode::Static)
+PL_IMPLEMENT_MESSAGE_TYPE(plMsgSequenceFade);
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plMsgSequenceFade, 1, plRTTIDefaultAllocator<plMsgSequenceFade>)
+{
+  PL_BEGIN_PROPERTIES
+  {
+    PL_MEMBER_PROPERTY("Color", m_Color),
+    PL_MEMBER_PROPERTY("Amount", m_fAmount),
+  }
+  PL_END_PROPERTIES;
+}
+PL_END_DYNAMIC_REFLECTED_TYPE;
+
+PL_BEGIN_STATIC_REFLECTED_TYPE(plSequenceBindingOverride, plNoBase, 1, plRTTIDefaultAllocator<plSequenceBindingOverride>)
+{
+  PL_BEGIN_PROPERTIES
+  {
+    PL_MEMBER_PROPERTY("Binding", m_sBinding),
+    PL_MEMBER_PROPERTY("ObjectPath", m_sObjectPath),
+  }
+  PL_END_PROPERTIES;
+}
+PL_END_STATIC_REFLECTED_TYPE;
+
+PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 4, plComponentMode::Static)
 {
   PL_BEGIN_PROPERTIES
   {
@@ -54,6 +80,8 @@ PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 3, plComponentMode::Static)
     PL_MEMBER_PROPERTY("Loop", m_bLoop),
     PL_MEMBER_PROPERTY("Speed", m_fSpeed)->AddAttributes(new plDefaultValueAttribute(1.0f)),
     PL_MEMBER_PROPERTY("ShowSubtitles", m_bShowSubtitles)->AddAttributes(new plDefaultValueAttribute(true)),
+    PL_MEMBER_PROPERTY("DrawFade", m_bDrawFade)->AddAttributes(new plDefaultValueAttribute(true)),
+    PL_ARRAY_MEMBER_PROPERTY("BindingOverrides", m_BindingOverrides),
   }
   PL_END_PROPERTIES;
   PL_BEGIN_ATTRIBUTES
@@ -67,6 +95,7 @@ PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 3, plComponentMode::Static)
     PL_MESSAGE_SENDER(m_EventTrackMsgSender),
     PL_MESSAGE_SENDER(m_SequenceEventMsgSender),
     PL_MESSAGE_SENDER(m_SubtitleMsgSender),
+    PL_MESSAGE_SENDER(m_FadeMsgSender),
   }
   PL_END_MESSAGESENDERS;
   PL_BEGIN_FUNCTIONS
@@ -75,6 +104,15 @@ PL_BEGIN_COMPONENT_TYPE(plSequencePlayerComponent, 3, plComponentMode::Static)
     PL_SCRIPT_FUNCTION_PROPERTY(Pause),
     PL_SCRIPT_FUNCTION_PROPERTY(Stop),
     PL_SCRIPT_FUNCTION_PROPERTY(Skip),
+    PL_SCRIPT_FUNCTION_PROPERTY(PlayRange, In, "Start", In, "End"),
+    PL_SCRIPT_FUNCTION_PROPERTY(ClearRange),
+    PL_SCRIPT_FUNCTION_PROPERTY(SetPlaybackTime, In, "Time"),
+    PL_SCRIPT_FUNCTION_PROPERTY(GetPlaybackTime),
+    PL_SCRIPT_FUNCTION_PROPERTY(GetDuration),
+    PL_SCRIPT_FUNCTION_PROPERTY(IsPlaying),
+    PL_SCRIPT_FUNCTION_PROPERTY(SetSpeed, In, "Speed"),
+    PL_SCRIPT_FUNCTION_PROPERTY(GetSpeed),
+    PL_SCRIPT_FUNCTION_PROPERTY(SetBindingOverridePath, In, "Binding", In, "ObjectPath"),
   }
   PL_END_FUNCTIONS;
 }
@@ -119,6 +157,15 @@ void plSequencePlayerComponent::SerializeComponent(plWorldWriter& inout_stream) 
 
   // version 3
   s << m_bShowSubtitles;
+
+  // version 4
+  s << m_bDrawFade;
+  s << m_BindingOverrides.GetCount();
+  for (const plSequenceBindingOverride& entry : m_BindingOverrides)
+  {
+    s << entry.m_sBinding;
+    s << entry.m_sObjectPath;
+  }
 }
 
 void plSequencePlayerComponent::DeserializeComponent(plWorldReader& inout_stream)
@@ -135,6 +182,20 @@ void plSequencePlayerComponent::DeserializeComponent(plWorldReader& inout_stream
   if (uiVersion >= 3)
   {
     s >> m_bShowSubtitles;
+  }
+
+  if (uiVersion >= 4)
+  {
+    s >> m_bDrawFade;
+
+    plUInt32 uiOverrides = 0;
+    s >> uiOverrides;
+    m_BindingOverrides.SetCount(uiOverrides);
+    for (plSequenceBindingOverride& entry : m_BindingOverrides)
+    {
+      s >> entry.m_sBinding;
+      s >> entry.m_sObjectPath;
+    }
   }
 }
 
@@ -155,9 +216,11 @@ void plSequencePlayerComponent::OnDeactivated()
   {
     StopAllRunningClips();
     RestoreCameras();
+    RestoreWorldState();
   }
 
   m_bPlaying = false;
+  m_bFreshStart = true;
 
   SUPER::OnDeactivated();
 }
@@ -205,12 +268,23 @@ void plSequencePlayerComponent::Play()
   }
 
   // Only a fresh start takes the view from gameplay; resuming after a pause keeps what it had.
-  if (!m_bDrivenByParent && m_PlaybackTime.IsZero() && !m_bPlaying)
+  if (m_bFreshStart && !m_bPlaying)
   {
-    CaptureGameplayCamera();
+    if (!m_bDrivenByParent)
+    {
+      CaptureGameplayCamera();
+
+      // A stopped player sits at the start. Playing backwards from there would end at once, so it starts at the end.
+      if (m_fSpeed < 0.0f && m_PlaybackTime <= GetRangeStart())
+        m_PlaybackTime = GetRangeEnd();
+      else if (m_PlaybackTime < GetRangeStart())
+        m_PlaybackTime = GetRangeStart();
+    }
+
     m_bFireKeysAtStart = true;
   }
 
+  m_bFreshStart = false;
   m_bPlaying = true;
 }
 
@@ -224,10 +298,99 @@ void plSequencePlayerComponent::Stop()
   m_bPlaying = false;
   m_PlaybackTime = plTime::MakeZero();
   m_bFireKeysAtStart = true;
+  m_bFreshStart = true;
 
   // stopping mid-cutscene must not leave a sound, animation or shot running
   StopAllRunningClips();
   RestoreCameras();
+  RestoreWorldState();
+}
+
+void plSequencePlayerComponent::PlayRange(plTime start, plTime end)
+{
+  m_RangeStart = plMath::Max(start, plTime::MakeZero());
+  m_RangeEnd = plMath::Max(end, plTime::MakeZero());
+
+  if (m_RangeEnd.IsPositive() && m_RangeEnd <= m_RangeStart)
+  {
+    // an empty range would finish in the frame it starts; play to the end of the sequence instead
+    m_RangeEnd = plTime::MakeZero();
+  }
+
+  if (!m_bBindingsCreated)
+    CreateBindings();
+
+  SetPlaybackTime(m_fSpeed < 0.0f ? GetRangeEnd() : GetRangeStart());
+  Play();
+}
+
+void plSequencePlayerComponent::ClearRange()
+{
+  m_RangeStart = plTime::MakeZero();
+  m_RangeEnd = plTime::MakeZero();
+}
+
+plTime plSequencePlayerComponent::GetDuration() const
+{
+  if (m_pPlayingDesc != nullptr)
+    return m_pPlayingDesc->GetDuration();
+
+  if (!m_hSequence.IsValid())
+    return plTime::MakeZero();
+
+  plResourceLock<plSequenceResource> pSequence(m_hSequence, plResourceAcquireMode::BlockTillLoaded);
+  if (!pSequence || pSequence.GetAcquireResult() == plResourceAcquireResult::MissingFallback)
+    return plTime::MakeZero();
+
+  return pSequence->GetDescriptor().GetDuration();
+}
+
+plTime plSequencePlayerComponent::GetRangeStart() const
+{
+  if (m_pPlayingDesc == nullptr)
+    return m_RangeStart;
+
+  return plMath::Min(m_RangeStart, m_pPlayingDesc->GetDuration());
+}
+
+plTime plSequencePlayerComponent::GetRangeEnd() const
+{
+  if (m_pPlayingDesc == nullptr)
+    return m_RangeEnd;
+
+  const plTime duration = m_pPlayingDesc->GetDuration();
+  return m_RangeEnd.IsPositive() ? plMath::Min(m_RangeEnd, duration) : duration;
+}
+
+void plSequencePlayerComponent::SetBindingOverride(plStringView sBinding, const plGameObjectHandle& hObject)
+{
+  if (hObject.IsInvalidated())
+    m_HandleOverrides.Remove(sBinding);
+  else
+    m_HandleOverrides[sBinding] = hObject;
+}
+
+void plSequencePlayerComponent::SetBindingOverridePath(plStringView sBinding, plStringView sObjectPath)
+{
+  for (plUInt32 i = 0; i < m_BindingOverrides.GetCount(); ++i)
+  {
+    if (m_BindingOverrides[i].m_sBinding == sBinding)
+    {
+      if (sObjectPath.IsEmpty())
+        m_BindingOverrides.RemoveAtAndCopy(i);
+      else
+        m_BindingOverrides[i].m_sObjectPath = sObjectPath;
+
+      return;
+    }
+  }
+
+  if (sObjectPath.IsEmpty())
+    return;
+
+  plSequenceBindingOverride& entry = m_BindingOverrides.ExpandAndGetRef();
+  entry.m_sBinding = sBinding;
+  entry.m_sObjectPath = sObjectPath;
 }
 
 void plSequencePlayerComponent::SetPlaybackTime(plTime time)
@@ -253,14 +416,154 @@ void plSequencePlayerComponent::Skip()
 
   // A skip is a seek to the end: keys marked "fire even if skipped" still fire, so a cutscene that
   // hands control back on its last key does so here too. The next Update then finishes normally.
-  SetPlaybackTime(m_pPlayingDesc->GetDuration());
+  SetPlaybackTime(m_fSpeed < 0.0f ? GetRangeStart() : GetRangeEnd());
+  m_bFreshStart = false;
   m_bPlaying = true;
 }
 
 // ---- binding resolve -------------------------------------------------------
 
+void plSequencePlayerComponent::ResolveBinding(const plSequenceBindingDesc& binding, const plRTTI* pComponentRtti, plHybridArray<plGameObject*, 8>& out_targets)
+{
+  out_targets.Clear();
+
+  // a shot resolves exactly as the sequence it belongs to, overrides included
+  plSequencePlayerComponent* pParent = nullptr;
+  if (!m_hParentPlayer.IsInvalidated() && GetWorld()->TryGetComponent(m_hParentPlayer, pParent))
+  {
+    pParent->ResolveBinding(binding, pComponentRtti, out_targets);
+    return;
+  }
+
+  plGameObjectHandle hOverride;
+  if (m_HandleOverrides.TryGetValue(binding.m_sName, hOverride))
+  {
+    plGameObject* pObject = nullptr;
+    if (GetWorld()->TryGetObject(hOverride, pObject))
+    {
+      plComponent* pComponent = nullptr;
+      if (pComponentRtti == nullptr || pObject->TryGetComponentOfBaseType(pComponentRtti, pComponent))
+        out_targets.PushBack(pObject);
+
+      return;
+    }
+  }
+
+  for (const plSequenceBindingOverride& entry : m_BindingOverrides)
+  {
+    if (!entry.m_sObjectPath.IsEmpty() && entry.m_sBinding == binding.m_sName)
+    {
+      ResolveBindingTargets(entry.m_sObjectPath, pComponentRtti, out_targets);
+      return;
+    }
+  }
+
+  ResolveBindingTargets(binding.m_sObjectSearchSequence, pComponentRtti, out_targets);
+}
+
+void plSequencePlayerComponent::AddPosedAndActivatedClips(const plDynamicArray<plSequenceClipDesc>& clips, plGameObject* pObject)
+{
+  AnimTarget* pAnim = nullptr;
+  ActivationTarget* pActivation = nullptr;
+
+  for (const plSequenceClipDesc& clip : clips)
+  {
+    if (clip.m_Kind == plSequenceClipKind::AnimationClip && !clip.m_sPayload.IsEmpty())
+    {
+      if (pAnim == nullptr)
+      {
+        m_AnimTargets.PushBack(PL_DEFAULT_NEW(AnimTarget));
+        pAnim = m_AnimTargets.PeekBack().Borrow();
+        pAnim->m_hObject = pObject->GetHandle();
+      }
+
+      pAnim->m_Clips.PushBack(&clip);
+      pAnim->m_hClips.PushBack(plResourceManager::LoadResource<plAnimationClipResource>(clip.m_sPayload));
+    }
+    else if (clip.m_Kind == plSequenceClipKind::Activation)
+    {
+      if (pActivation == nullptr)
+      {
+        pActivation = &m_ActivationTargets.ExpandAndGetRef();
+        pActivation->m_hObject = pObject->GetHandle();
+        pActivation->m_bOriginalActive = pObject->GetActiveFlag();
+      }
+
+      pActivation->m_Clips.PushBack(&clip);
+    }
+  }
+}
+
+void plSequencePlayerComponent::SpawnBindings()
+{
+  if (m_pPlayingDesc == nullptr)
+    return;
+
+  // Spawned objects live below the outermost player's owner: that is where binding paths resolve first, for this
+  // sequence and for every shot inside it.
+  plSequencePlayerComponent* pOutermost = this;
+  while (!pOutermost->m_hParentPlayer.IsInvalidated())
+  {
+    plSequencePlayerComponent* pParent = nullptr;
+    if (!GetWorld()->TryGetComponent(pOutermost->m_hParentPlayer, pParent))
+      break;
+
+    pOutermost = pParent;
+  }
+
+  plGameObject* pRoot = pOutermost->GetOwner();
+
+  for (const plSequenceBindingDesc& binding : m_pPlayingDesc->m_Bindings)
+  {
+    if (binding.m_sSpawnPrefab.IsEmpty())
+      continue;
+
+    const plPrefabResourceHandle hPrefab = plResourceManager::LoadResource<plPrefabResource>(binding.m_sSpawnPrefab);
+
+    plTransform local;
+    local.m_vPosition = binding.m_vSpawnPosition;
+    local.m_qRotation = binding.m_qSpawnRotation;
+    local.m_vScale.Set(1.0f);
+
+    plHybridArray<plGameObject*, 4> roots;
+
+    plPrefabInstantiationOptions options;
+    options.m_hParent = pRoot->GetHandle();
+    options.m_pCreatedRootObjectsOut = &roots;
+    options.m_bForceDynamic = true; // its tracks move it
+
+    const plPrefabResource::InstantiateResult result =
+      plPrefabResource::InstantiatePrefab(hPrefab, true, *GetWorld(), plTransform::MakeGlobalTransform(pRoot->GetGlobalTransform(), local), options);
+
+    if (result != plPrefabResource::InstantiateResult::Success || roots.IsEmpty())
+    {
+      plLog::Warning("Sequence binding '{0}': the prefab '{1}' could not be spawned.", binding.m_sName, binding.m_sSpawnPrefab);
+      continue;
+    }
+
+    // The binding finds its object by name, so the spawned root takes the first name of the binding's path.
+    plStringView sName = binding.m_sObjectSearchSequence;
+    if (const char* szSeparator = sName.FindSubString("/"))
+      sName = plStringView(sName.GetStartPointer(), szSeparator);
+
+    roots[0]->SetName(sName);
+
+    for (plGameObject* pSpawned : roots)
+    {
+      m_SpawnedObjects.PushBack(pSpawned->GetHandle());
+    }
+  }
+}
+
 void plSequencePlayerComponent::CreateBindings()
 {
+  // a previous playback's spawned objects and borrowed state go before anything new is made
+  RestoreWorldState();
+
+  m_AnimTargets.Clear();
+  m_ActivationTargets.Clear();
+  m_CVars.Clear();
+
   m_GoFloatBindings.Clear();
   m_ComponentFloatBindings.Clear();
   m_ColorBindings.Clear();
@@ -280,6 +583,9 @@ void plSequencePlayerComponent::CreateBindings()
   m_pPlayingDesc = PL_DEFAULT_NEW(plSequenceResourceDescriptor);
   *m_pPlayingDesc = pSequence->GetDescriptor();
 
+  // before anything resolves, so the tracks and clips of a spawnable binding find the object made for them
+  SpawnBindings();
+
   plUInt32 uiResolved = 0;
 
   for (const plSequenceBindingDesc& bindingDesc : m_pPlayingDesc->m_Bindings)
@@ -298,7 +604,7 @@ void plSequencePlayerComponent::CreateBindings()
       }
 
       plHybridArray<plGameObject*, 8> targets;
-      ResolveBindingTargets(bindingDesc.m_sObjectSearchSequence, pComponentRtti, targets);
+      ResolveBinding(bindingDesc, pComponentRtti, targets);
 
       for (plGameObject* pTargetObject : targets)
       {
@@ -339,7 +645,7 @@ void plSequencePlayerComponent::CreateBindings()
       continue;
 
     plHybridArray<plGameObject*, 8> targets;
-    ResolveBindingTargets(bindingDesc.m_sObjectSearchSequence, nullptr, targets);
+    ResolveBinding(bindingDesc, nullptr, targets);
 
     if (targets.IsEmpty())
       continue;
@@ -350,6 +656,8 @@ void plSequencePlayerComponent::CreateBindings()
       binding.m_pClip = &clipDesc;
       binding.m_hObject = targets[0]->GetHandle();
     }
+
+    AddPosedAndActivatedClips(bindingDesc.m_Clips, targets[0]);
 
     if (!bindingDesc.m_Events.IsEmpty())
     {
@@ -367,6 +675,41 @@ void plSequencePlayerComponent::CreateBindings()
     ClipBinding& binding = m_Clips.ExpandAndGetRef();
     binding.m_pClip = &clipDesc;
     binding.m_hObject = GetOwner()->GetHandle();
+  }
+
+  AddPosedAndActivatedClips(m_pPlayingDesc->m_Clips, GetOwner());
+
+  // console variable tracks: found once, with the value to put back when playback stops
+  for (const plSequenceGlobalTrackDesc& track : m_pPlayingDesc->m_GlobalTracks)
+  {
+    if (track.m_Kind != plSequenceGlobalTrackKind::ConsoleVariable)
+      continue;
+
+    plCVar* pCVar = plCVar::FindCVarByName(track.m_sName);
+    if (pCVar == nullptr || pCVar->GetType() == plCVarType::String)
+    {
+      plLog::Warning("Sequence console variable track: '{0}' is not a numeric console variable, so that track does nothing.", track.m_sName);
+      continue;
+    }
+
+    CVarState& state = m_CVars.ExpandAndGetRef();
+    state.m_pTrack = &track;
+    state.m_pCVar = pCVar;
+
+    switch (pCVar->GetType())
+    {
+      case plCVarType::Float:
+        state.m_fOriginal = static_cast<plCVarFloat*>(pCVar)->GetValue();
+        break;
+      case plCVarType::Int:
+        state.m_fOriginal = static_cast<plCVarInt*>(pCVar)->GetValue();
+        break;
+      case plCVarType::Bool:
+        state.m_fOriginal = static_cast<plCVarBool*>(pCVar)->GetValue() ? 1.0 : 0.0;
+        break;
+      default:
+        break;
+    }
   }
 
   ResolveCameraCuts();
@@ -458,43 +801,71 @@ void plSequencePlayerComponent::Update()
 
   if (!m_bPlaying || m_pPlayingDesc == nullptr)
   {
-    DrawSubtitle(); // a paused line stays up
+    DrawSubtitle(); // a paused line stays up, and so does a paused fade
+    DrawFade();
     return;
   }
 
-  const plTime tStart = m_PlaybackTime;
-  const plTime duration = m_pPlayingDesc->GetDuration();
-  plTime tNew = m_PlaybackTime + GetWorld()->GetClock().GetTimeDiff() * (double)m_fSpeed;
+  const plTime rangeStart = GetRangeStart();
+  const plTime rangeEnd = GetRangeEnd();
+  const plTime span = rangeEnd - rangeStart;
+
+  // A time dilation track changes the world clock's speed. The sequence keeps its own pace through that, or the
+  // track would slow the playhead that is reading it.
+  const plClock& clock = GetWorld()->GetClock();
+  plTime diff = clock.GetTimeDiff();
+  if (m_bClockSpeedTaken && clock.GetSpeed() > 0.0)
+    diff = diff * (m_fOriginalClockSpeed / clock.GetSpeed());
+
+  plTime tNew = m_PlaybackTime + diff * (double)m_fSpeed;
 
   bool bFinished = false;
-  if (tNew >= duration)
+  if (m_fSpeed >= 0.0f && tNew >= rangeEnd)
   {
-    if (m_bLoop && duration.IsPositive())
+    if (m_bLoop && span.IsPositive())
     {
       // play out to the end, then carry on from the start: both halves are continuous playback
-      AdvanceTo(duration, true);
+      AdvanceTo(rangeEnd, true);
 
-      while (tNew >= duration)
+      while (tNew >= rangeEnd)
       {
-        tNew -= duration;
+        tNew -= span;
       }
 
-      m_PlaybackTime = plTime::MakeZero();
-      m_bFireKeysAtStart = true;
+      m_PlaybackTime = rangeStart;
+      m_bFireKeysAtStart = rangeStart.IsZero();
       AdvanceTo(tNew, true);
     }
     else
     {
       bFinished = true;
-      AdvanceTo(duration, true);
+      AdvanceTo(rangeEnd, true);
+    }
+  }
+  else if (m_fSpeed < 0.0f && tNew <= rangeStart)
+  {
+    if (m_bLoop && span.IsPositive())
+    {
+      AdvanceTo(rangeStart, true);
+
+      while (tNew <= rangeStart)
+      {
+        tNew += span;
+      }
+
+      m_PlaybackTime = rangeEnd;
+      AdvanceTo(tNew, true);
+    }
+    else
+    {
+      bFinished = true;
+      AdvanceTo(rangeStart, true);
     }
   }
   else
   {
     AdvanceTo(tNew, true);
   }
-
-  PL_IGNORE_UNUSED(tStart);
 
   if (bFinished)
   {
@@ -505,9 +876,11 @@ void plSequencePlayerComponent::Update()
 
     // hand the view back to whatever owned it before the cutscene
     RestoreCameras();
+    RestoreWorldState();
 
     m_PlaybackTime = plTime::MakeZero();
     m_bFireKeysAtStart = true;
+    m_bFreshStart = true;
 
     plMsgSequenceFinished msg;
     m_SequenceFinishedMsgSender.SendEventMessage(msg, this, GetOwner());
@@ -515,6 +888,7 @@ void plSequencePlayerComponent::Update()
   else
   {
     DrawSubtitle();
+    DrawFade();
   }
 }
 
@@ -534,8 +908,14 @@ void plSequencePlayerComponent::AdvanceTo(plTime newTime, bool bContinuous)
 
 void plSequencePlayerComponent::Evaluate()
 {
+  const plUInt64 uiTick = ToTicks(m_PlaybackTime);
+
+  // activation first: a track cannot pose or move an object the same frame it comes back otherwise
+  UpdateActivation(uiTick);
   ApplyAnimations(m_PlaybackTime);
   UpdateClips(m_PlaybackTime);
+  UpdateAnimationPoses(uiTick);
+  ApplyGlobalTracks(m_PlaybackTime);
 
   // This sequence's cut first, then the shots: a shot with cameras of its own makes this sequence step
   // aside, and when both use the same camera the shot's promotion has to be the one that lands last.
@@ -623,6 +1003,11 @@ void plSequencePlayerComponent::UpdateClips(plTime lookupTime)
   {
     const plSequenceClipDesc& clip = *m_Clips[i].m_pClip;
 
+    // Animation and activation clips are not started and stopped: what they do is worked out from the playhead
+    // every frame, see UpdateAnimationPoses and UpdateActivation.
+    if (clip.m_Kind == plSequenceClipKind::AnimationClip || clip.m_Kind == plSequenceClipKind::Activation)
+      continue;
+
     const bool bShouldRun = uiTick >= clip.m_uiStartTick && uiTick < clip.GetEndTick();
     const bool bIsRunning = m_RunningClips.Contains(i);
 
@@ -683,35 +1068,6 @@ void plSequencePlayerComponent::StartClip(ClipBinding& ref_clip)
     case plSequenceClipKind::AudioTrigger:
       playTrigger(clip.m_sPayload, clip.m_sStopPayload);
       break;
-
-    case plSequenceClipKind::AnimationClip:
-    {
-      if (clip.m_sPayload.IsEmpty())
-        break;
-
-      plSimpleAnimationComponent* pAnim = nullptr;
-      if (!pObject->TryGetComponentOfBaseType(pAnim))
-      {
-        // Created on demand for the same reason the audio trigger is: a cutscene should not
-        // require the level to have been prepared for it.
-        GetWorld()->GetOrCreateComponentManager<plSimpleAnimationComponentManager>()->CreateComponent(pObject, pAnim);
-
-        if (pAnim == nullptr)
-        {
-          plLog::Warning("Sequence clip: could not create an animation player for '{0}'.", clip.m_sPayload);
-          break;
-        }
-      }
-
-      pAnim->SetAnimationClipFile(clip.m_sPayload);
-      pAnim->m_fSpeed = clip.m_fSpeed;
-      // The clip's own length on the timeline is what decides when it stops, so the animation runs
-      // once from the start rather than looping under it.
-      pAnim->m_AnimationMode = plPropertyAnimMode::Once;
-      pAnim->SetNormalizedPlaybackPosition(0.0f);
-      pAnim->SetActiveFlag(true);
-      break;
-    }
 
     case plSequenceClipKind::SubSequence:
     {
@@ -845,20 +1201,227 @@ void plSequencePlayerComponent::StopClip(ClipBinding& ref_clip)
       break;
     }
 
-    case plSequenceClipKind::AnimationClip:
-    {
-      // Deactivated rather than left at its last pose: the clip's length on the timeline is what
-      // owns the animation's lifetime.
-      plSimpleAnimationComponent* pAnim = nullptr;
-      if (pObject->TryGetComponentOfBaseType(pAnim))
-      {
-        pAnim->SetActiveFlag(false);
-      }
-      break;
-    }
-
     default:
       break;
+  }
+}
+
+// ---- animation clips, activation, sequence-level tracks ------------------------
+
+void plSequencePlayerComponent::UpdateAnimationPoses(plUInt64 uiTick)
+{
+  for (const plUniquePtr<AnimTarget>& pTarget : m_AnimTargets)
+  {
+    plGameObject* pObject = nullptr;
+    if (!GetWorld()->TryGetObject(pTarget->m_hObject, pObject))
+      continue;
+
+    plHybridArray<plSequenceAnimSample, 4> samples;
+    plSequenceClipEval::ComputeAnimationSamples(pTarget->m_Clips.GetArrayPtr(), uiTick, samples);
+
+    if (samples.IsEmpty())
+    {
+      // between clips the object's own animation runs again
+      pTarget->m_Poser.Release(GetWorld());
+      continue;
+    }
+
+    plHybridArray<plSequenceAnimPoser::Input, 4> inputs;
+
+    for (const plSequenceAnimSample& sample : samples)
+    {
+      const plAnimationClipResourceHandle& hClip = pTarget->m_hClips[sample.m_uiClip];
+
+      plResourceLock<plAnimationClipResource> pClip(hClip, plResourceAcquireMode::BlockTillLoaded_NeverFail);
+      if (pClip.GetAcquireResult() != plResourceAcquireResult::Final)
+        continue;
+
+      plSequenceAnimPoser::Input& input = inputs.ExpandAndGetRef();
+      input.m_hClip = hClip;
+      input.m_fWeight = sample.m_fWeight;
+      input.m_fNormalizedPosition = plSequenceClipEval::NormalizedPosition(*pTarget->m_Clips[sample.m_uiClip], sample.m_fLocalSeconds, pClip->GetDescriptor().GetDuration());
+    }
+
+    pTarget->m_Poser.Apply(pObject, inputs);
+  }
+}
+
+void plSequencePlayerComponent::UpdateActivation(plUInt64 uiTick)
+{
+  for (const ActivationTarget& target : m_ActivationTargets)
+  {
+    plGameObject* pObject = nullptr;
+    if (!GetWorld()->TryGetObject(target.m_hObject, pObject))
+      continue;
+
+    bool bHasActivation = false;
+    const bool bActive = plSequenceClipEval::IsActiveAt(target.m_Clips.GetArrayPtr(), uiTick, bHasActivation);
+
+    if (bHasActivation && pObject->GetActiveFlag() != bActive)
+      pObject->SetActiveFlag(bActive);
+  }
+}
+
+void plSequencePlayerComponent::ApplyGlobalTracks(plTime lookupTime)
+{
+  if (m_pPlayingDesc == nullptr || m_pPlayingDesc->m_GlobalTracks.IsEmpty())
+    return;
+
+  const double fTime = lookupTime.GetSeconds();
+
+  float fFade = 0.0f;
+  plColor fadeColor = m_FadeColor;
+  bool bHasFade = false;
+
+  for (const plSequenceGlobalTrackDesc& track : m_pPlayingDesc->m_GlobalTracks)
+  {
+    if (track.m_Curve.IsEmpty())
+      continue;
+
+    const double fValue = track.m_Curve.Evaluate(fTime);
+
+    switch (track.m_Kind)
+    {
+      case plSequenceGlobalTrackKind::Fade:
+      {
+        // of several fade tracks the one covering most wins, in its colour
+        const float fAmount = plMath::Clamp(static_cast<float>(fValue), 0.0f, 1.0f);
+        if (!bHasFade || fAmount > fFade)
+        {
+          fFade = fAmount;
+          fadeColor = track.m_Color;
+        }
+        bHasFade = true;
+        break;
+      }
+
+      case plSequenceGlobalTrackKind::TimeDilation:
+      {
+        plClock& clock = GetWorld()->GetClock();
+
+        if (!m_bClockSpeedTaken)
+        {
+          m_bClockSpeedTaken = true;
+          m_fOriginalClockSpeed = clock.GetSpeed();
+        }
+
+        // never fully stopped: the player reads the clock, so a stopped clock would hold the playhead on this key
+        clock.SetSpeed(m_fOriginalClockSpeed * plMath::Max(fValue, 0.01));
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  for (const CVarState& state : m_CVars)
+  {
+    if (state.m_pTrack->m_Curve.IsEmpty())
+      continue;
+
+    const double fValue = state.m_pTrack->m_Curve.Evaluate(fTime);
+
+    switch (state.m_pCVar->GetType())
+    {
+      case plCVarType::Float:
+        *static_cast<plCVarFloat*>(state.m_pCVar) = static_cast<float>(fValue);
+        break;
+      case plCVarType::Int:
+        *static_cast<plCVarInt*>(state.m_pCVar) = static_cast<int>(plMath::Round(fValue));
+        break;
+      case plCVarType::Bool:
+        *static_cast<plCVarBool*>(state.m_pCVar) = fValue >= 0.5;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (bHasFade && (fFade != m_fFadeAmount || fadeColor != m_FadeColor))
+  {
+    m_fFadeAmount = fFade;
+    m_FadeColor = fadeColor;
+
+    plMsgSequenceFade msg;
+    msg.m_Color = m_FadeColor;
+    msg.m_fAmount = m_fFadeAmount;
+    m_FadeMsgSender.SendEventMessage(msg, this, GetOwner());
+  }
+}
+
+void plSequencePlayerComponent::DrawFade()
+{
+  if (!m_bDrawFade || m_fFadeAmount <= 0.0f)
+    return;
+
+  // larger than any view, so the rectangle covers it whatever its resolution
+  plColor color = m_FadeColor;
+  color.a = m_fFadeAmount;
+  plDebugRenderer::Draw2DRectangle(plDebugRendererContext(GetWorld()), plRectFloat(0.0f, 0.0f, 16384.0f, 16384.0f), 0.0f, color);
+}
+
+void plSequencePlayerComponent::RestoreWorldState()
+{
+  plWorld* pWorld = GetWorld();
+
+  for (const plUniquePtr<AnimTarget>& pTarget : m_AnimTargets)
+  {
+    pTarget->m_Poser.Release(pWorld);
+  }
+
+  for (const ActivationTarget& target : m_ActivationTargets)
+  {
+    plGameObject* pObject = nullptr;
+    if (pWorld->TryGetObject(target.m_hObject, pObject) && pObject->GetActiveFlag() != target.m_bOriginalActive)
+      pObject->SetActiveFlag(target.m_bOriginalActive);
+  }
+
+  if (m_bClockSpeedTaken)
+  {
+    m_bClockSpeedTaken = false;
+    pWorld->GetClock().SetSpeed(m_fOriginalClockSpeed);
+  }
+
+  for (const CVarState& state : m_CVars)
+  {
+    switch (state.m_pCVar->GetType())
+    {
+      case plCVarType::Float:
+        *static_cast<plCVarFloat*>(state.m_pCVar) = static_cast<float>(state.m_fOriginal);
+        break;
+      case plCVarType::Int:
+        *static_cast<plCVarInt*>(state.m_pCVar) = static_cast<int>(state.m_fOriginal);
+        break;
+      case plCVarType::Bool:
+        *static_cast<plCVarBool*>(state.m_pCVar) = state.m_fOriginal >= 0.5;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (m_fFadeAmount != 0.0f)
+  {
+    m_fFadeAmount = 0.0f;
+
+    plMsgSequenceFade msg;
+    msg.m_Color = m_FadeColor;
+    msg.m_fAmount = 0.0f;
+    m_FadeMsgSender.SendEventMessage(msg, this, GetOwner());
+  }
+
+  if (!m_SpawnedObjects.IsEmpty())
+  {
+    for (const plGameObjectHandle& hObject : m_SpawnedObjects)
+    {
+      pWorld->DeleteObjectDelayed(hObject, false);
+    }
+
+    m_SpawnedObjects.Clear();
+
+    // every binding into the spawned objects is gone with them, so the next Play resolves afresh and spawns again
+    m_bBindingsCreated = false;
   }
 }
 
@@ -901,6 +1464,7 @@ void plSequencePlayerComponent::DriveShots(plTime lookupTime)
 
     pShot->AdvanceTo(shotTime, bContinuous);
     pShot->DrawSubtitle();
+    pShot->DrawFade();
   }
 }
 

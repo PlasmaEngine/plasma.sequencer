@@ -37,6 +37,7 @@ struct PL_SEQUENCER_DLL plSequenceClipKind
     AnimationClip, ///< plays a skeletal animation on the bound object
     SubSequence,   ///< plays another sequence asset, driven by this sequence's clock
     DialogueLine,  ///< a spoken line: optional voice trigger plus a subtitle
+    Activation,    ///< the bound object is active while the playhead is inside a clip of this kind, inactive otherwise
 
     Count,
     Default = AudioTrigger,
@@ -66,6 +67,10 @@ struct PL_SEQUENCER_DLL plSequenceClipDesc
   plString m_sSpeaker;             ///< dialogue: who speaks the line
   plString m_sText;                ///< dialogue: fallback text, shown when the text key has no translation
   plString m_sVoice;               ///< dialogue: audio trigger of the voice line, may be empty
+
+  // Version 7 additions.
+  bool m_bLoop = false;          ///< animation: the animation repeats under the clip instead of stopping on its last frame
+  bool m_bHoldLastFrame = false; ///< animation: after the clip ends its last pose stays until the next animation clip starts
 
   plUInt64 GetEndTick() const { return m_uiStartTick + m_uiDurationTicks; }
 };
@@ -120,6 +125,40 @@ struct PL_SEQUENCER_DLL plSequenceBindingDesc
 
   /// Events sent to the bound object itself, so the object's own script handles them. Sorted by tick.
   plDynamicArray<plSequenceEventDesc> m_Events;
+
+  // Version 7 additions.
+
+  /// Not empty for a spawnable binding: the prefab the player creates when the sequence starts and removes when it
+  /// stops. The created object takes the first name of the search sequence, so the binding's tracks and clips find it.
+  plString m_sSpawnPrefab;
+  plVec3 m_vSpawnPosition = plVec3::MakeZero(); ///< local to the player's owner
+  plQuat m_qSpawnRotation = plQuat::MakeIdentity();
+};
+
+/// \brief What a sequence-level track drives. These tracks belong to no scene object.
+struct PL_SEQUENCER_DLL plSequenceGlobalTrackKind
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Fade,            ///< screen fade: the curve is the amount (0 clear, 1 fully covered), in the track's colour
+    TimeDilation,    ///< world clock speed: 1 is normal, 0.5 half speed. The sequence itself keeps its own pace.
+    ConsoleVariable, ///< a numeric cvar, named by the track, set to the curve's value and restored when playback stops
+
+    Default = Fade,
+  };
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceGlobalTrackKind);
+
+/// \brief One compiled sequence-level track.
+struct PL_SEQUENCER_DLL plSequenceGlobalTrackDesc
+{
+  plEnum<plSequenceGlobalTrackKind> m_Kind;
+  plString m_sName; ///< console variable: the cvar's name
+  plCurve1D m_Curve;
+  plColor m_Color = plColor::Black; ///< fade: the colour faded to
 };
 
 /// \brief One camera cut: from this tick until the next cut (or the end), this camera is the view.
@@ -157,6 +196,9 @@ struct PL_SEQUENCER_DLL plSequenceResourceDescriptor
   /// Blend from the last cut back to that camera's live pose, over the end of the sequence.
   plUInt64 m_uiGameplayBlendOutTicks = 0;
   plEnum<plSequenceBlendCurve> m_GameplayBlendCurve;
+
+  /// Fade, time dilation and console variable tracks. Version 7.
+  plDynamicArray<plSequenceGlobalTrackDesc> m_GlobalTracks;
 
   plTime GetDuration() const { return plTime::MakeFromSeconds((double)m_uiDurationTicks / (double)plSequenceTicksPerSecond); }
 

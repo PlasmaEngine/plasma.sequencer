@@ -125,4 +125,20 @@ private:
   plDynamicArray<PickedProperty> m_PickerProperties;
   plDynamicArray<const plDocumentObject*> m_MenuCameras;
   plDynamicArray<plString> m_MenuTriggers;
+
+  /// Runs the sequence validator and lists what it found in a menu under the Check button; picking a finding selects
+  /// what it is about.
+  void ShowValidation();
+
+  /// Asks for a folder name and moves the binding there.
+  void SetBindingFolderByPrompt(const plUuid& bindingGuid);
+
+  /// Renames a folder, or with bDissolve takes every binding out of it.
+  void RenameFolder(plStringView sFolder, bool bDissolve);
+
+  /// A sequence-level track's own setting: the fade colour, or the console variable's name.
+  void EditGlobalTrack(const plUuid& trackGuid, plUInt32 uiWhat);
+
+  plUInt32 m_uiValidate = 0;
+  plDynamicArray<plSequenceIssue> m_Issues; ///< what the open findings menu lists
 };

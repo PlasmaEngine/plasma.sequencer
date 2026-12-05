@@ -263,6 +263,14 @@ void plSequenceModel::DocumentPropertyEventHandler(const plDocumentObjectPropert
 
   const plRTTI* pType = e.m_pObject->GetType();
 
+  // A clip's kind picks its lane and the lanes' counts. A new clip is added with the default kind and
+  // given its own straight after, so this is what moves it off the Audio lane.
+  if (pType->IsDerivedFrom<plSequenceClip>() && e.m_sProperty == "Kind")
+  {
+    RebuildModel();
+    return;
+  }
+
   if (pType == plGetStaticRTTI<plCurveControlPointData>() || pType == plGetStaticRTTI<plColorControlPoint>() ||
       pType == plGetStaticRTTI<plAlphaControlPoint>() || pType == plGetStaticRTTI<plIntensityControlPoint>() ||
       pType == plGetStaticRTTI<plSequenceCameraCut>() || pType->IsDerivedFrom<plSequenceClip>())

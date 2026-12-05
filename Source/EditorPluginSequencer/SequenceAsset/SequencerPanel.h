@@ -4,6 +4,7 @@
 #include <EditorPluginSequencer/SequenceAsset/SequenceTrackView.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Menu.h>
+#include <EditorUi/Runtime.h>
 #include <EditorUi/SearchMenu.h>
 #include <Foundation/Types/UniquePtr.h>
 
@@ -141,4 +142,6 @@ private:
 
   plUInt32 m_uiValidate = 0;
   plDynamicArray<plSequenceIssue> m_Issues; ///< what the open findings menu lists
+
+  plEditorUiTimerGroup m_Timers; ///< opens the Render dialog after the click that asked for it
 };

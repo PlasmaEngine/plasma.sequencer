@@ -534,7 +534,9 @@ void plSequenceRenderEngineDlg::OnUiEvent(const plMsgUiEvent& event)
 
   if (sId == s_szBrowse)
   {
-    Browse();
+    // the folder picker runs a modal loop of its own, which only draws outside this event's frame
+    m_Timers.Start(plTime::MakeZero(), [this]()
+      { Browse(); });
   }
   else if (sId == s_szKeepFrames)
   {

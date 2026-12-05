@@ -252,7 +252,10 @@ void plSequencerPanel::OnTransport(plUInt32 uiControl, plInt32 iValue)
     m_pDocument->SetPilotCamera(iValue != 0);
   else if (uiControl == m_uiRender)
   {
-    plSequenceRenderEngineDlg::Open(m_pDocument);
+    // The dialog's modal loop draws through the UI runtime's tick, which does nothing while a frame is being rendered,
+    // and a control event can arrive inside one. Opened from the timer, outside any frame, it always draws.
+    m_Timers.Start(plTime::MakeZero(), [this]()
+      { plSequenceRenderEngineDlg::Open(m_pDocument); });
   }
   else if (uiControl == m_uiSnap)
   {

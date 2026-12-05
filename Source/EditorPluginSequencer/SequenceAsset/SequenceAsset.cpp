@@ -225,15 +225,24 @@ namespace
       cuts.Sort([](const Cut& lhs, const Cut& rhs) -> bool
         { return lhs.m_uiStart < rhs.m_uiStart; });
 
+      // Cuts saved before version 3 have no transition properties at all, so they are added rather than changed.
+      auto SetProperty = [](plAbstractObjectNode* pCutNode, plStringView sName, const plVariant& value)
+      {
+        if (pCutNode->FindProperty(sName) != nullptr)
+          pCutNode->ChangeProperty(sName, value);
+        else
+          pCutNode->AddProperty(sName, value);
+      };
+
       for (plUInt32 c = 0; c < cuts.GetCount(); ++c)
       {
         plUInt64 uiOverlap = 0;
         if (c > 0 && cuts[c - 1].m_uiStart + cuts[c - 1].m_uiDuration > cuts[c].m_uiStart)
           uiOverlap = cuts[c - 1].m_uiStart + cuts[c - 1].m_uiDuration - cuts[c].m_uiStart;
 
-        cuts[c].m_pNode->ChangeProperty("Transition", plString(uiOverlap > 0 ? "plSequenceTransitionType::CameraBlend" : "plSequenceTransitionType::Cut"));
+        SetProperty(cuts[c].m_pNode, "Transition", plString(uiOverlap > 0 ? "plSequenceTransitionType::CameraBlend" : "plSequenceTransitionType::Cut"));
         if (uiOverlap > 0)
-          cuts[c].m_pNode->ChangeProperty("TransitionTicks", uiOverlap);
+          SetProperty(cuts[c].m_pNode, "TransitionTicks", uiOverlap);
       }
     }
   };

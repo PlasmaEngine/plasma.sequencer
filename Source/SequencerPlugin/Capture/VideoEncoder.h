@@ -12,7 +12,7 @@ class plImage;
 /// These are the delivery formats worth having, not everything ffmpeg can do. Each is here because
 /// it answers a question the others do not, and the dialog only offers the ones the machine can
 /// actually run.
-struct PL_SEQUENCER_DLL plVideoCodec
+struct PL_SEQUENCER_DLL plSequenceVideoCodec
 {
   using StorageType = plUInt8;
 
@@ -53,7 +53,7 @@ struct PL_SEQUENCER_DLL plVideoEncoderDesc
   plUInt32 m_uiHeight = 1080;
   plUInt32 m_uiFramesPerSecond = 60;
 
-  plEnum<plVideoCodec> m_Codec;
+  plEnum<plSequenceVideoCodec> m_Codec;
   plEnum<plVideoQuality> m_Quality;
 
   /// Target bits per second. Only used by encoders that cannot work to a quality target; the ffmpeg
@@ -119,14 +119,14 @@ public:
   /// An ffmpeg build is not one thing: plenty ship without libx265 or any AV1 encoder at all. This
   /// asks the executable what it has (once, cached) so a codec the user picks cannot fail twenty
   /// minutes into a render.
-  static bool IsCodecAvailable(plVideoEncoderKind::Enum kind, plVideoCodec::Enum codec);
+  static bool IsCodecAvailable(plVideoEncoderKind::Enum kind, plSequenceVideoCodec::Enum codec);
 
   /// \brief Name for the dialog, e.g. "H.265 (HEVC)".
-  static plStringView GetCodecDisplayName(plVideoCodec::Enum codec);
+  static plStringView GetCodecDisplayName(plSequenceVideoCodec::Enum codec);
 
   /// \brief Container the codec belongs in, without the dot: "mp4", or "mov" for ProRes, which is
   /// not legal in an mp4 and which no NLE expects to find there.
-  static plStringView GetContainerExtension(plVideoCodec::Enum codec);
+  static plStringView GetContainerExtension(plSequenceVideoCodec::Enum codec);
 
   /// \brief Null when the kind is unavailable, so callers cannot half-start a render.
   static plUniquePtr<plVideoEncoder> Create(plVideoEncoderKind::Enum kind);

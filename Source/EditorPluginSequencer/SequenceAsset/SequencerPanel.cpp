@@ -6,6 +6,7 @@
 #include <EditorPluginSequencer/SequenceAsset/SequenceTrackTypes.h>
 #include <EditorPluginSequencer/SequenceAsset/SequencerPanel.h>
 #include <EditorUi/Surface.h>
+#include <GuiFoundation/EngineUi/EngineColorDialog.h>
 #include <GuiFoundation/EngineUi/EnginePrompt.h>
 #include <GuiFoundation/EngineUi/EngineUiControlStrip.h>
 #include <GuiFoundation/UIServices/DynamicStringEnum.h>
@@ -26,6 +27,9 @@ namespace
     AddLane = 10,         ///< + plSequenceClipKind: a clip lane on the binding
     AddSequenceLane = 20, ///< + plSequenceClipKind: a sequence-level clip lane
     AddEventLane = 30,    ///< the binding's Events lane
+    AddFade = 40,         ///< sequence-level curve tracks
+    AddTimeDilation,
+    AddConsoleVariable,
     CutToCamera = 100,    ///< + camera index
     AddTrigger = 1000,    ///< + trigger index
     AddClipHere = 2000,
@@ -36,6 +40,17 @@ namespace
     GameplayBlendIn = 3000,
     GameplayBlendOut,
     GameplayBlendCurve,
+    ToggleMute = 3100,
+    ToggleSolo,
+    ToggleLock,
+    MoveToFolder,
+    LeaveFolder,
+    RenameFolder,
+    DissolveFolder,
+    FadeColour,
+    RenameVariable,
+    ShowProperties,
+    Issue = 5000, ///< + index into the validator's findings
   };
 
   constexpr const char* s_BlendCurves[] = {"Linear", "Ease In-Out", "Ease Out"};
@@ -169,6 +184,7 @@ void plSequencerPanel::CreateTransport()
   m_uiAutoKey = m_pTransport->AddIconTextButton(Icon::Record, "AUTO-KEY", "Auto-key: record changes to the context scene as keys at the playhead. With this off, the scene cannot be edited from here.", true, plEditorUi::Danger());
   m_uiPilot = m_pTransport->AddIconButton(Icon::Camera, "Pilot: view through the camera of the active cut while scrubbing.", true);
   m_uiRender = m_pTransport->AddIconTextButton(Icon::Render, "Render...", "Render this sequence to an image sequence, and optionally a video.");
+  m_uiValidate = m_pTransport->AddIconTextButton(Icon::Check, "Check", "Check the sequence for things that will not work in the game: bindings and cameras that find no object, clips with nothing to play, lines too fast to read.");
   m_pTransport->AddSeparator();
 
   // The readout reads as one line, "00:03.200 f 96 / 00:12.000": each part is as wide as its longest text, so the
@@ -216,8 +232,10 @@ void plSequencerPanel::OnTransport(plUInt32 uiControl, plInt32 iValue)
       { OnAddTrackPicked(uiId, bindingGuid, plVec2(plSequenceTrackView::HeadWidth * 0.5f, 0.0f)); });
     PL_IGNORE_UNUSED(rect);
   }
+  else if (uiControl == m_uiValidate)
+    ShowValidation();
   else if (uiControl == m_uiToStart)
-    m_pDocument->SetScrubberPosition(0);
+    m_pDocument->SetScrubberPosition(m_pDocument->GetRangeStartTick());
   else if (uiControl == m_uiPrevFrame)
     OnStepFrame(-1);
   else if (uiControl == m_uiPlay)
@@ -225,7 +243,7 @@ void plSequencerPanel::OnTransport(plUInt32 uiControl, plInt32 iValue)
   else if (uiControl == m_uiNextFrame)
     OnStepFrame(+1);
   else if (uiControl == m_uiToEnd)
-    m_pDocument->SetScrubberPosition(m_pDocument->GetDurationTicks());
+    m_pDocument->SetScrubberPosition(m_pDocument->GetRangeEndTick());
   else if (uiControl == m_uiLoop)
     m_pDocument->SetRepeatAnimation(iValue != 0);
   else if (uiControl == m_uiAutoKey)
@@ -234,7 +252,10 @@ void plSequencerPanel::OnTransport(plUInt32 uiControl, plInt32 iValue)
     m_pDocument->SetPilotCamera(iValue != 0);
   else if (uiControl == m_uiRender)
   {
-    plSequenceRenderEngineDlg::Open(m_pDocument);
+    // The dialog's modal loop draws through the UI runtime's tick, which does nothing while a frame is being rendered,
+    // and a control event can arrive inside one. Opened from the timer, outside any frame, it always draws.
+    m_Timers.Start(plTime::MakeZero(), [this]()
+      { plSequenceRenderEngineDlg::Open(m_pDocument); });
   }
   else if (uiControl == m_uiSnap)
   {
@@ -282,7 +303,7 @@ void plSequencerPanel::CreateStatusRow()
   m_pStatus = static_cast<plEditorUiControlStrip*>(AddChild(plUniquePtr<plEditorUiContent>(PL_DEFAULT_NEW(plEditorUiControlStrip))));
 
   m_uiSelection = m_pStatus->AddLabel("0 keys selected", 160.0f);
-  m_pStatus->AddHint("Ruler: drag scrubs, wheel zooms, right-drag pans \xC2\xB7 lanes: [Ctrl]+wheel zooms \xC2\xB7 double-click adds \xC2\xB7 [Del] \xC2\xB7 [Ctrl]+C / V \xC2\xB7 [Left]/[Right] nudge");
+  m_pStatus->AddHint("Ruler: drag scrubs, wheel zooms, right-drag pans \xC2\xB7 double-click adds \xC2\xB7 [Del] \xC2\xB7 [Ctrl]+C / V / D \xC2\xB7 [S] splits a clip \xC2\xB7 [M] mutes \xC2\xB7 [I] / [O] range \xC2\xB7 [PgUp] / [PgDn] previous / next key");
 
   m_pTimeline->m_Events.AddEventHandler(plMakeDelegate(&plSequencerPanel::OnTrackViewEvent, this));
 }
@@ -369,20 +390,165 @@ plUuid plSequencerPanel::GetTargetBinding() const
     return plUuid();
   }
 
-  // the row's binding: itself, or the top-level node above it
-  plInt32 iNode = pRow->m_iNode;
-  while (m_pModel->GetNode(iNode).m_iParent >= 0)
-    iNode = m_pModel->GetNode(iNode).m_iParent;
+  // the row's binding: itself, or the nearest binding above it
+  for (plInt32 iNode = pRow->m_iNode; iNode >= 0; iNode = m_pModel->GetNode(iNode).m_iParent)
+  {
+    const plSequenceModel::Node& node = m_pModel->GetNode(iNode);
+    if (node.m_Kind == plSequenceModel::RowKind::Binding)
+      return node.m_ObjectGuid;
+  }
 
-  const plSequenceModel::Node& top = m_pModel->GetNode(iNode);
-  return top.m_Kind == plSequenceModel::RowKind::Binding ? top.m_ObjectGuid : plUuid();
+  return plUuid();
+}
+
+void plSequencerPanel::ShowValidation()
+{
+  m_Issues.Clear();
+  m_pDocument->Validate(m_Issues);
+
+  if (m_Issues.IsEmpty())
+  {
+    plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("Sequence check: no problems found."), plTime::MakeFromSeconds(4));
+    return;
+  }
+
+  // errors first, each one an item that selects what it is about
+  plEditorUiMenu menu;
+  plUInt32 uiErrors = 0;
+  for (const plSequenceIssue& issue : m_Issues)
+  {
+    if (issue.m_Severity == plSequenceIssue::Severity::Error)
+      ++uiErrors;
+  }
+
+  plStringBuilder sHead;
+  sHead.SetFormat("{} {}, {} {}", uiErrors, uiErrors == 1 ? "error" : "errors", m_Issues.GetCount() - uiErrors, m_Issues.GetCount() - uiErrors == 1 ? "warning" : "warnings");
+  menu.AddAction(sHead, 0).m_bEnabled = false;
+  menu.AddSeparator();
+
+  for (plUInt32 uiPass = 0; uiPass < 2; ++uiPass)
+  {
+    const plSequenceIssue::Severity severity = uiPass == 0 ? plSequenceIssue::Severity::Error : plSequenceIssue::Severity::Warning;
+
+    for (plUInt32 i = 0; i < m_Issues.GetCount(); ++i)
+    {
+      if (m_Issues[i].m_Severity != severity)
+        continue;
+
+      auto& item = menu.AddAction(m_Issues[i].m_sText, MenuId::Issue + i);
+      item.m_bDanger = severity == plSequenceIssue::Severity::Error;
+      item.m_sIcon = plEditorUi::IconPath(severity == plSequenceIssue::Severity::Error ? plEditorUi::Icon::Clear : plEditorUi::Icon::Locate);
+    }
+  }
+
+  m_pTransport->ShowMenu(m_uiValidate, menu, [this](plUInt32 uiId)
+    {
+    if (uiId < MenuId::Issue || uiId - MenuId::Issue >= m_Issues.GetCount())
+      return;
+
+    const plSequenceIssue& issue = m_Issues[uiId - MenuId::Issue];
+    const plDocumentObject* pObject = issue.m_Object.IsValid() ? m_pDocument->GetObjectManager()->GetObject(issue.m_Object) : nullptr;
+    if (pObject == nullptr)
+      return;
+
+    // the row it is on, the object in the property grid, and the playhead where it starts
+    m_pTrackView->SelectRowFor(pObject->GetType()->IsDerivedFrom<plSequenceClip>() && pObject->GetParent() != nullptr ? pObject->GetParent()->GetGuid() : issue.m_Object);
+    m_pDocument->GetSelectionManager()->SetSelection(pObject);
+
+    if (pObject->GetType()->FindPropertyByName("StartTick") != nullptr)
+      m_pDocument->SetScrubberPosition(plMath::Min(pObject->GetTypeAccessor().GetValue("StartTick").ConvertTo<plUInt64>(), m_pDocument->GetDurationTicks())); });
+}
+
+void plSequencerPanel::SetBindingFolderByPrompt(const plUuid& bindingGuid)
+{
+  const plDocumentObject* pBindingObj = m_pDocument->GetObjectManager()->GetObject(bindingGuid);
+  if (pBindingObj == nullptr)
+    return;
+
+  bool bOk = false;
+  const plString sFolder = plEnginePrompt::GetText("Move to Folder", "Folder name. Bindings that name the same folder are shown together:",
+    pBindingObj->GetTypeAccessor().GetValue("Folder").ConvertTo<plString>(), &bOk);
+  if (bOk)
+    m_pDocument->SetBindingFolder(bindingGuid, sFolder);
+}
+
+void plSequencerPanel::RenameFolder(plStringView sFolder, bool bDissolve)
+{
+  plString sNewName;
+  if (!bDissolve)
+  {
+    bool bOk = false;
+    sNewName = plEnginePrompt::GetText("Rename Folder", "Folder name:", sFolder, &bOk);
+    if (!bOk || sNewName.IsEmpty() || sNewName == sFolder)
+      return;
+  }
+
+  // one undo step for every binding in the folder
+  plHybridArray<plUuid, 16> bindings;
+  const plDocumentObject* pPropObj = m_pDocument->GetPropertyObject();
+  for (plInt32 b = 0; b < pPropObj->GetTypeAccessor().GetCount("Bindings"); ++b)
+  {
+    const plVariant guid = pPropObj->GetTypeAccessor().GetValue("Bindings", b);
+    const plDocumentObject* pBindingObj = guid.IsA<plUuid>() ? m_pDocument->GetObjectManager()->GetObject(guid.Get<plUuid>()) : nullptr;
+    if (pBindingObj != nullptr && pBindingObj->GetTypeAccessor().GetValue("Folder").ConvertTo<plString>() == sFolder)
+      bindings.PushBack(guid.Get<plUuid>());
+  }
+
+  plCommandHistory* pHistory = m_pDocument->GetCommandHistory();
+  pHistory->StartTransaction(bDissolve ? "Dissolve Folder" : "Rename Folder");
+
+  for (const plUuid& bindingGuid : bindings)
+    m_pDocument->SetBindingFolder(bindingGuid, sNewName);
+
+  pHistory->FinishTransaction();
+}
+
+void plSequencerPanel::EditGlobalTrack(const plUuid& trackGuid, plUInt32 uiWhat)
+{
+  const plSequenceTrack* pTrack = m_pDocument->GetTrack(trackGuid);
+  if (pTrack == nullptr)
+    return;
+
+  plSetObjectPropertyCommand cmd;
+  cmd.m_Object = trackGuid;
+
+  if (uiWhat == MenuId::FadeColour)
+  {
+    plColor color = pTrack->m_GlobalColor;
+    if (!plEngineColorDialog::PickColor(color, false, false, "Fade Colour"))
+      return;
+
+    cmd.m_sProperty = "GlobalColor";
+    cmd.m_NewValue = color;
+  }
+  else
+  {
+    bool bOk = false;
+    const plString sName = plEnginePrompt::GetText("Console Variable", "Name of the numeric console variable this track drives:", pTrack->m_sGlobalName, &bOk);
+    if (!bOk)
+      return;
+
+    cmd.m_sProperty = "GlobalName";
+    cmd.m_NewValue = sName;
+  }
+
+  plCommandHistory* pHistory = m_pDocument->GetCommandHistory();
+  pHistory->StartTransaction(uiWhat == MenuId::FadeColour ? "Fade Colour" : "Console Variable");
+  pHistory->AddCommand(cmd).AssertSuccess();
+  pHistory->FinishTransaction();
 }
 
 void plSequencerPanel::OnDeleteSelected()
 {
   const plSequenceModel::FlatRow* pRow = m_pTrackView->GetSelectedRow();
-  if (pRow == nullptr || pRow->IsCameraCutLane() || pRow->IsEventLane() || pRow->IsClipLane())
+  if (pRow == nullptr || pRow->IsCameraCutLane() || pRow->IsEventLane() || pRow->IsClipLane() || pRow->IsFolder())
     return;
+
+  if (m_pDocument->IsLocked(pRow->m_ObjectGuid))
+  {
+    plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("This row is locked. Unlock it to remove it."), plTime::MakeFromSeconds(4));
+    return;
+  }
 
   // Removing the objects fires the structure events the document listens to, so the preview
   // mapping drops those tracks and restores the properties they were driving.
@@ -430,6 +596,22 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
     item.m_sIcon = IconPath(Icon::Clear);
     item.m_bDanger = true;
   };
+
+  auto addToggle = [&](plStringView sLabel, plUInt32 uiId, bool bOn, Icon icon)
+  {
+    auto& item = menu.AddAction(sLabel, uiId);
+    item.m_sIcon = IconPath(icon);
+    item.m_bCheckable = true;
+    item.m_bChecked = bOn;
+  };
+
+  // The row's own flags. A track under a muted binding shows as muted without being muted itself, and a vector
+  // group has the flag when all of its axes do.
+  const bool bIsGroup = !row.m_AxisTracks.IsEmpty();
+  const bool bFlagMuted = bIsGroup ? node.m_bMuted : m_pDocument->GetRowFlag(row.m_ObjectGuid, "Muted");
+  const bool bFlagSolo = m_pDocument->GetRowFlag(row.m_ObjectGuid, "Solo");
+  const bool bFlagLocked = bIsGroup ? node.m_bLocked : m_pDocument->GetRowFlag(row.m_ObjectGuid, "Locked");
+  const plString sFolderName = row.IsFolder() ? node.m_sDisplay : plString();
 
   if (row.IsCameraCutLane())
   {
@@ -503,20 +685,78 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
       menu.AddAction("Rebind to Selected Object...", MenuId::Rebind);
     }
 
+    // Mute leaves the binding out of the preview and of the game; solo previews only the soloed bindings and never
+    // changes the game; lock stops timeline edits.
+    menu.AddSeparator();
+    addToggle("Mute", MenuId::ToggleMute, bFlagMuted, Icon::Hidden);
+    addToggle("Solo", MenuId::ToggleSolo, bFlagSolo, Icon::Follow);
+    addToggle("Lock", MenuId::ToggleLock, bFlagLocked, Icon::Locked);
+
+    menu.AddSeparator();
+    menu.AddAction("Move to Folder...", MenuId::MoveToFolder).m_sIcon = IconPath(Icon::Folder);
+    if (node.m_iParent >= 0)
+      menu.AddAction("Take out of Folder", MenuId::LeaveFolder);
+
+    // where a spawnable binding's prefab and placement are set
+    menu.AddAction("Show Binding Properties", MenuId::ShowProperties);
+
     menu.AddSeparator();
     addDanger("Remove Binding and its Tracks", MenuId::RemoveRow);
   }
+  else if (row.IsFolder())
+  {
+    menu.AddAction("Rename Folder...", MenuId::RenameFolder);
+    menu.AddAction("Dissolve Folder", MenuId::DissolveFolder).m_sTooltip = "Takes every binding out of the folder; the bindings stay.";
+  }
   else if (!row.IsEventLane())
   {
+    const plSequenceTrack* pTrack = m_pDocument->GetTrack(row.m_ObjectGuid);
+
+    if (node.m_bGlobalTrack && pTrack != nullptr)
+    {
+      if (pTrack->m_GlobalKind == plSequenceGlobalTrackKind::Fade)
+        menu.AddAction("Fade Colour...", MenuId::FadeColour);
+      else if (pTrack->m_GlobalKind == plSequenceGlobalTrackKind::ConsoleVariable)
+        menu.AddAction("Console Variable...", MenuId::RenameVariable);
+    }
+
+    // a vector group's flags stand for all of its axes
+    addToggle("Mute", MenuId::ToggleMute, bFlagMuted, Icon::Hidden);
+    addToggle("Lock", MenuId::ToggleLock, bFlagLocked, Icon::Locked);
+    menu.AddSeparator();
     addDanger("Remove Track", MenuId::RemoveRow);
   }
 
   if (menu.m_Items.IsEmpty())
     return;
 
-  m_pTimeline->ShowContextMenu(vPosition, std::move(menu), [this, row, uiTick, vPosition](plUInt32 uiId)
+  m_pTimeline->ShowContextMenu(vPosition, std::move(menu), [this, row, uiTick, vPosition, bFlagMuted, bFlagSolo, bFlagLocked, sFolderName](plUInt32 uiId)
     {
-    if (uiId >= MenuId::CutToCamera && uiId < MenuId::AddTrigger)
+    if (uiId == MenuId::ToggleMute || uiId == MenuId::ToggleLock || uiId == MenuId::ToggleSolo)
+    {
+      const char* szFlag = uiId == MenuId::ToggleMute ? "Muted" : uiId == MenuId::ToggleLock ? "Locked" : "Solo";
+      const bool bValue = !(uiId == MenuId::ToggleMute ? bFlagMuted : uiId == MenuId::ToggleLock ? bFlagLocked : bFlagSolo);
+
+      // a vector group sets every axis in one undo step
+      plCommandHistory* pHistory = m_pDocument->GetCommandHistory();
+      pHistory->StartTransaction(szFlag);
+      if (row.m_AxisTracks.IsEmpty())
+        m_pDocument->SetRowFlag(row.m_ObjectGuid, szFlag, bValue);
+      for (const plUuid& axisGuid : row.m_AxisTracks)
+        m_pDocument->SetRowFlag(axisGuid, szFlag, bValue);
+      pHistory->FinishTransaction();
+    }
+    else if (uiId == MenuId::MoveToFolder)
+      SetBindingFolderByPrompt(row.m_ObjectGuid);
+    else if (uiId == MenuId::LeaveFolder)
+      m_pDocument->SetBindingFolder(row.m_ObjectGuid, {});
+    else if (uiId == MenuId::RenameFolder || uiId == MenuId::DissolveFolder)
+      RenameFolder(sFolderName, uiId == MenuId::DissolveFolder);
+    else if (uiId == MenuId::FadeColour || uiId == MenuId::RenameVariable)
+      EditGlobalTrack(row.m_ObjectGuid, uiId);
+    else if (uiId == MenuId::ShowProperties)
+      m_pDocument->GetSelectionManager()->SetSelection(m_pDocument->GetObjectManager()->GetObject(row.m_ObjectGuid));
+    else if (uiId >= MenuId::CutToCamera && uiId < MenuId::AddTrigger)
     {
       const plUInt32 uiCamera = uiId - MenuId::CutToCamera;
       if (uiCamera < m_MenuCameras.GetCount())
@@ -636,6 +876,12 @@ void plSequencerPanel::BuildAddTrackMenu(plEditorUiMenu& ref_menu, const plUuid&
 
       if (type.m_Lane == plSequenceTrackLane::Clips)
         addItem(sequence, type, MenuId::AddSequenceLane + type.m_iClipKind, hasLane(pPropObj, type.m_iClipKind, type.m_iClipKind), "added");
+      else if (type.m_Lane == plSequenceTrackLane::Fade)
+        addItem(sequence, type, MenuId::AddFade, false, "");
+      else if (type.m_Lane == plSequenceTrackLane::TimeDilation)
+        addItem(sequence, type, MenuId::AddTimeDilation, m_pDocument->HasGlobalTrack(plSequenceGlobalTrackKind::TimeDilation), "added");
+      else if (type.m_Lane == plSequenceTrackLane::ConsoleVariable)
+        addItem(sequence, type, MenuId::AddConsoleVariable, false, "");
       else
         addItem(sequence, type, 0, true, "always shown"); // camera cuts and events are pinned to the top
     }
@@ -787,6 +1033,28 @@ void plSequencerPanel::OnAddTrackPicked(plUInt32 uiId, const plUuid& bindingGuid
     case MenuId::AddProperty:
       ShowPropertyPicker(bindingGuid, vPickerPosition);
       return;
+    case MenuId::AddFade:
+      m_pTrackView->SelectRowFor(m_pDocument->AddGlobalTrack(plSequenceGlobalTrackKind::Fade, ""));
+      return;
+    case MenuId::AddTimeDilation:
+      m_pTrackView->SelectRowFor(m_pDocument->AddGlobalTrack(plSequenceGlobalTrackKind::TimeDilation, ""));
+      return;
+    case MenuId::AddConsoleVariable:
+    {
+      bool bOk = false;
+      const plString sName = plEnginePrompt::GetText("Console Variable Track", "Name of the numeric console variable to drive:", {}, &bOk);
+      if (!bOk || sName.IsEmpty())
+        return;
+
+      if (m_pDocument->HasGlobalTrack(plSequenceGlobalTrackKind::ConsoleVariable, sName))
+      {
+        plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("This sequence already has a track for '{}'.", sName), plTime::MakeFromSeconds(4));
+        return;
+      }
+
+      m_pTrackView->SelectRowFor(m_pDocument->AddGlobalTrack(plSequenceGlobalTrackKind::ConsoleVariable, sName));
+      return;
+    }
     default:
       break;
   }

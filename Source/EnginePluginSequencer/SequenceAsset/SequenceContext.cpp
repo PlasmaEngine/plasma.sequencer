@@ -11,6 +11,9 @@
 #include <RendererCore/Debug/DebugRenderer.h>
 #include <RendererCore/Pipeline/View.h>
 #include <RendererCore/RenderWorld/RenderWorld.h>
+#include <Core/ResourceManager/ResourceManager.h>
+#include <Foundation/Math/Rect.h>
+#include <SequencerPlugin/Playback/SequenceClipEval.h>
 
 // clang-format off
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceContext, 1, plRTTIDefaultAllocator<plSequenceContext>)
@@ -125,6 +128,48 @@ void plSequenceContext::HandleMessage(const plEditorEngineDocumentMsg* pMsg)
     if (pConfig->m_sWhatToDo == "SequenceSubtitlePreview")
     {
       m_sSubtitlePreview = pConfig->m_sValue;
+      return;
+    }
+
+    // "<object guid>;clip|weight|seconds|loop;...": the animation clips under the playhead, already resolved to
+    // weights and times by the editor. The guid alone hands the object back to its own animation.
+    if (pConfig->m_sWhatToDo == "SequenceAnimPreview")
+    {
+      PreviewAnimation(pConfig->m_sValue);
+      return;
+    }
+
+    // "<object guid>|1", "|0" or "|restore"
+    if (pConfig->m_sWhatToDo == "SequenceActivationPreview")
+    {
+      PreviewActivation(pConfig->m_sValue);
+      return;
+    }
+
+    // "amount|r|g|b", or empty for no fade. Drawn every frame until it changes.
+    if (pConfig->m_sWhatToDo == "SequenceFadePreview")
+    {
+      plHybridArray<plStringView, 4> parts;
+      plStringView(pConfig->m_sValue).Split(false, parts, "|");
+
+      m_fFadePreview = 0.0f;
+      if (parts.GetCount() == 4)
+      {
+        double v[4] = {};
+        bool bValid = true;
+        for (plUInt32 i = 0; i < 4; ++i)
+        {
+          plStringBuilder sPart = parts[i];
+          bValid &= plConversionUtils::StringToFloat(sPart, v[i]).Succeeded();
+        }
+
+        if (bValid)
+        {
+          m_fFadePreview = plMath::Clamp((float)v[0], 0.0f, 1.0f);
+          m_FadePreviewColor = plColor((float)v[1], (float)v[2], (float)v[3], 1.0f);
+        }
+      }
+
       return;
     }
   }
@@ -313,7 +358,147 @@ void plSequenceContext::UpdateDocumentContext()
     }
   }
 
+  // The fade track's cover, queued once per render frame for the same reason, and again only over the editor's
+  // viewports: a cut thumbnail of a faded moment would be a blank tile.
+  if (m_fFadePreview > 0.0f && m_uiFadeFrame != plRenderWorld::GetFrameCounter())
+  {
+    m_uiFadeFrame = plRenderWorld::GetFrameCounter();
+
+    plColor color = m_FadePreviewColor;
+    color.a = m_fFadePreview;
+
+    for (const plEngineProcessViewContext* pEditorView : m_ViewContexts)
+    {
+      if (pEditorView != nullptr)
+        plDebugRenderer::Draw2DRectangle(plDebugRendererContext(pEditorView->GetViewHandle()), plRectFloat(0.0f, 0.0f, 16384.0f, 16384.0f), 0.0f, color);
+    }
+  }
+
   plEngineProcessDocumentContext::UpdateDocumentContext();
+}
+
+void plSequenceContext::PreviewAnimation(plStringView sValue)
+{
+  plWorld* pWorld = GetWorld();
+  if (pWorld == nullptr)
+    return;
+
+  plHybridArray<plStringView, 8> parts;
+  sValue.Split(false, parts, ";");
+  if (parts.IsEmpty())
+    return;
+
+  const plUuid guid = plConversionUtils::ConvertStringToUuid(parts[0]);
+
+  PL_LOCK(pWorld->GetWriteMarker());
+
+  plUInt32 uiPoser = plInvalidIndex;
+  for (plUInt32 i = 0; i < m_AnimPreviews.GetCount(); ++i)
+  {
+    if (m_AnimPreviews[i].m_Object == guid)
+    {
+      uiPoser = i;
+      break;
+    }
+  }
+
+  plGameObject* pObject = nullptr;
+  const bool bHasObject = pWorld->TryGetObject(GetContext().m_GameObjectMap.GetHandle(guid), pObject);
+
+  // no clip under the playhead any more, or the object is gone: its own animation components take over again
+  if (parts.GetCount() == 1 || !bHasObject)
+  {
+    if (uiPoser != plInvalidIndex)
+    {
+      m_AnimPreviews[uiPoser].m_pPoser->Release(pWorld);
+      m_AnimPreviews.RemoveAtAndSwap(uiPoser);
+    }
+
+    return;
+  }
+
+  plHybridArray<plSequenceAnimPoser::Input, 4> inputs;
+  for (plUInt32 p = 1; p < parts.GetCount(); ++p)
+  {
+    plHybridArray<plStringView, 4> fields;
+    parts[p].Split(true, fields, "|");
+    if (fields.GetCount() != 4 || fields[0].IsEmpty())
+      continue;
+
+    double fWeight = 0.0, fSeconds = 0.0;
+    plStringBuilder sField = fields[1];
+    if (plConversionUtils::StringToFloat(sField, fWeight).Failed())
+      continue;
+
+    sField = fields[2];
+    if (plConversionUtils::StringToFloat(sField, fSeconds).Failed())
+      continue;
+
+    const plAnimationClipResourceHandle hClip = plResourceManager::LoadResource<plAnimationClipResource>(fields[0]);
+    plResourceLock<plAnimationClipResource> pClip(hClip, plResourceAcquireMode::BlockTillLoaded_NeverFail);
+    if (pClip.GetAcquireResult() != plResourceAcquireResult::Final)
+      continue;
+
+    // only the two fields the position maths reads
+    plSequenceClipDesc desc;
+    desc.m_bLoop = fields[3] == plStringView("1");
+
+    plSequenceAnimPoser::Input& input = inputs.ExpandAndGetRef();
+    input.m_hClip = hClip;
+    input.m_fWeight = (float)fWeight;
+    input.m_fNormalizedPosition = plSequenceClipEval::NormalizedPosition(desc, fSeconds, pClip->GetDescriptor().GetDuration());
+  }
+
+  if (inputs.IsEmpty())
+    return;
+
+  if (uiPoser == plInvalidIndex)
+  {
+    uiPoser = m_AnimPreviews.GetCount();
+    AnimPreview& preview = m_AnimPreviews.ExpandAndGetRef();
+    preview.m_Object = guid;
+    preview.m_pPoser = PL_DEFAULT_NEW(plSequenceAnimPoser);
+  }
+
+  m_AnimPreviews[uiPoser].m_pPoser->Apply(pObject, inputs);
+}
+
+void plSequenceContext::PreviewActivation(plStringView sValue)
+{
+  plWorld* pWorld = GetWorld();
+  if (pWorld == nullptr)
+    return;
+
+  plHybridArray<plStringView, 2> parts;
+  sValue.Split(false, parts, "|");
+  if (parts.GetCount() != 2)
+    return;
+
+  const plUuid guid = plConversionUtils::ConvertStringToUuid(parts[0]);
+
+  PL_LOCK(pWorld->GetWriteMarker());
+
+  plGameObject* pObject = nullptr;
+  if (!pWorld->TryGetObject(GetContext().m_GameObjectMap.GetHandle(guid), pObject))
+  {
+    m_OriginalActive.Remove(guid);
+    return;
+  }
+
+  if (parts[1] == plStringView("restore"))
+  {
+    bool bOriginal = true;
+    if (m_OriginalActive.Remove(guid, &bOriginal))
+      pObject->SetActiveFlag(bOriginal);
+
+    return;
+  }
+
+  // what the scene had, kept so removing the activation track puts it back
+  if (!m_OriginalActive.Contains(guid))
+    m_OriginalActive.Insert(guid, pObject->GetActiveFlag());
+
+  pObject->SetActiveFlag(parts[1] == plStringView("1"));
 }
 
 plGameObject* plSequenceContext::ResolvePreviewAudioObject(plStringView sObjectGuid)

@@ -25,7 +25,7 @@ bool plVideoEncoderFactory::IsAvailable(plVideoEncoderKind::Enum kind)
   return false;
 }
 
-bool plVideoEncoderFactory::IsCodecAvailable(plVideoEncoderKind::Enum kind, plVideoCodec::Enum codec)
+bool plVideoEncoderFactory::IsCodecAvailable(plVideoEncoderKind::Enum kind, plSequenceVideoCodec::Enum codec)
 {
   if (!IsAvailable(kind))
     return false;
@@ -35,7 +35,7 @@ bool plVideoEncoderFactory::IsCodecAvailable(plVideoEncoderKind::Enum kind, plVi
     case plVideoEncoderKind::MediaFoundation:
       // The MF writer is wired for H.264 only. Windows can do HEVC, but only with a codec pack the
       // user may not have, and claiming support we cannot guarantee is how a render fails at the end.
-      return codec == plVideoCodec::H264;
+      return codec == plSequenceVideoCodec::H264;
 
     case plVideoEncoderKind::FfmpegCli:
       return !plVideoEncoderFfmpeg::ResolveEncoderName(codec).IsEmpty();
@@ -44,27 +44,27 @@ bool plVideoEncoderFactory::IsCodecAvailable(plVideoEncoderKind::Enum kind, plVi
   return false;
 }
 
-plStringView plVideoEncoderFactory::GetCodecDisplayName(plVideoCodec::Enum codec)
+plStringView plVideoEncoderFactory::GetCodecDisplayName(plSequenceVideoCodec::Enum codec)
 {
   switch (codec)
   {
-    case plVideoCodec::H264:
+    case plSequenceVideoCodec::H264:
       return "H.264";
-    case plVideoCodec::H265:
+    case plSequenceVideoCodec::H265:
       return "H.265 (HEVC)";
-    case plVideoCodec::AV1:
+    case plSequenceVideoCodec::AV1:
       return "AV1";
-    case plVideoCodec::ProRes:
+    case plSequenceVideoCodec::ProRes:
       return "ProRes 422";
   }
 
   return "H.264";
 }
 
-plStringView plVideoEncoderFactory::GetContainerExtension(plVideoCodec::Enum codec)
+plStringView plVideoEncoderFactory::GetContainerExtension(plSequenceVideoCodec::Enum codec)
 {
   // ProRes in an mp4 is not something an NLE expects to find, and some refuse it outright.
-  return codec == plVideoCodec::ProRes ? "mov" : "mp4";
+  return codec == plSequenceVideoCodec::ProRes ? "mov" : "mp4";
 }
 
 plUniquePtr<plVideoEncoder> plVideoEncoderFactory::Create(plVideoEncoderKind::Enum kind)

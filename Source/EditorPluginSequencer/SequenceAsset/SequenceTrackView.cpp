@@ -61,7 +61,20 @@ namespace
     PasteKeys,
     SelectAll,
     AddMarker,
+    SplitClip,
+    DuplicateClip,
+    RippleDeleteClip,
+    MuteClip,
+    CopyClipItem,
+    PasteClipItem,
+    RangeStartHere,
+    RangeEndHere,
+    ClearRange,
   };
+
+  // The playback range's two ruler markers. They are not marker objects, so they answer to ids of their own.
+  constexpr plUInt64 s_uiRangeInMarker = 0x52414E4745494E01ull;
+  constexpr plUInt64 s_uiRangeOutMarker = 0x52414E474F555401ull;
 } // namespace
 
 plSequenceTrackView::plSequenceTrackView(plEditorUiTrackView& ref_view)
@@ -158,8 +171,9 @@ void plSequenceTrackView::DocumentPropertyEventHandler(const plDocumentObjectPro
   if (e.m_EventType != plDocumentObjectPropertyEvent::Type::PropertySet || e.m_pObject == nullptr)
     return;
 
-  // markers and event keys are not part of the model, so their names and times are redrawn from here
-  if (e.m_pObject->GetType() == plGetStaticRTTI<plSequenceMarker>() || e.m_pObject->GetType() == plGetStaticRTTI<plEventTrackControlPointData>())
+  // markers, event keys and the playback range are not part of the model, so they are redrawn from here
+  if (e.m_pObject->GetType() == plGetStaticRTTI<plSequenceMarker>() || e.m_pObject->GetType() == plGetStaticRTTI<plEventTrackControlPointData>() ||
+      e.m_pObject->GetType() == plGetStaticRTTI<plSequenceData>())
   {
     Refresh();
     return;
@@ -328,6 +342,22 @@ void plSequenceTrackView::BuildContent(plEngineTrackContent& out_content)
     marker.m_sLabel = pMarkerObj->GetTypeAccessor().GetValue("Name").ConvertTo<plString>();
     m_Markers.Insert(marker.m_uiId, pMarkerObj->GetGuid());
   }
+
+  // the playback range: IN and OUT on the ruler, draggable like any marker
+  if (pDoc->HasPlaybackRange())
+  {
+    plEngineTrackMarker& in = out_content.m_Markers.ExpandAndGetRef();
+    in.m_uiId = s_uiRangeInMarker;
+    in.m_fTime = ToSeconds(static_cast<plInt64>(pDoc->GetRangeStartTick()));
+    in.m_sLabel = "IN";
+    in.m_Color = plEditorUi::Accent();
+
+    plEngineTrackMarker& out = out_content.m_Markers.ExpandAndGetRef();
+    out.m_uiId = s_uiRangeOutMarker;
+    out.m_fTime = ToSeconds(static_cast<plInt64>(pDoc->GetRangeEndTick()));
+    out.m_sLabel = "OUT";
+    out.m_Color = plEditorUi::Accent();
+  }
 }
 
 void plSequenceTrackView::AddLaneContent(plUInt32 uiLane, plUInt32 uiRow, plEngineTrackContent& ref_content)
@@ -345,8 +375,8 @@ void plSequenceTrackView::AddLaneContent(plUInt32 uiLane, plUInt32 uiRow, plEngi
   lane.m_StripColor = node.m_Color;
   lane.m_sIcon = node.m_sIconPath;
   lane.m_uiDepth = row.m_uiDepth;
-  lane.m_bGroup = row.m_Kind == Kind::Binding;
-  lane.m_bExpandable = (row.m_Kind == Kind::Binding || row.m_Kind == Kind::VectorGroup) && !node.m_Children.IsEmpty();
+  lane.m_bGroup = row.m_Kind == Kind::Binding || row.m_Kind == Kind::Folder;
+  lane.m_bExpandable = (row.m_Kind == Kind::Binding || row.m_Kind == Kind::VectorGroup || row.m_Kind == Kind::Folder) && !node.m_Children.IsEmpty();
   lane.m_bExpanded = !m_Collapsed.Contains(row.m_ObjectGuid);
   lane.m_bAddButton = row.m_Kind == Kind::Binding && !node.m_bUnresolved;
   lane.m_bHighlighted = IsSelected(row);
@@ -357,12 +387,22 @@ void plSequenceTrackView::AddLaneContent(plUInt32 uiLane, plUInt32 uiRow, plEngi
 
   if (node.m_bUnresolved)
     lane.m_LabelColor = plEditorUi::Danger();
+  else if (node.m_bMuted)
+    lane.m_LabelColor = plEditorUi::Dim(); // a muted row plays nothing, so it steps back
+  else if (node.m_bSolo)
+    lane.m_LabelColor = plEditorUi::Accent();
+
+  if (node.m_bMuted)
+    lane.m_IconColor = plEditorUi::Dim();
 
   switch (row.m_Kind)
   {
     case Kind::Binding:
       AddBindingSummary(uiLane, uiRow, ref_content);
       break;
+
+    case Kind::Folder:
+      break; // a head only
 
     case Kind::CameraCutLane:
       AddCameraCuts(uiLane, ref_content);
@@ -500,7 +540,10 @@ void plSequenceTrackView::AddCameraCuts(plUInt32 uiLane, plEngineTrackContent& r
 
 void plSequenceTrackView::AddClips(plUInt32 uiLane, const plSequenceModel::FlatRow& row, plEngineTrackContent& ref_content)
 {
-  const plColorGammaUB laneColor = m_pModel->GetNode(row.m_iNode).m_Color;
+  const plSequenceModel::Node& laneNode = m_pModel->GetNode(row.m_iNode);
+  const plColorGammaUB laneColor = laneNode.m_Color;
+  const bool bLaneMuted = laneNode.m_bMuted;
+  const bool bLaneLocked = laneNode.m_bLocked;
 
   ForEachClip(row, [&](const plDocumentObject* pClipObj)
     {
@@ -571,6 +614,43 @@ void plSequenceTrackView::AddClips(plUInt32 uiLane, const plSequenceModel::FlatR
       }
     }
 
+    if (iKind == plSequenceClipKind::Activation)
+    {
+      clip.m_sLabel = "active";
+    }
+    else if (iKind == plSequenceClipKind::AnimationClip && pClip != nullptr && !sFriendly.IsEmpty())
+    {
+      // what the timing fields do to the animation, readable off the bar
+      plStringBuilder sLabel = sFriendly;
+      if (pClip->m_fSpeed != 1.0f)
+        sLabel.AppendFormat("  x{}", plArgF(pClip->m_fSpeed, 2));
+      if (pClip->m_uiTrimStartTicks > 0)
+        sLabel.AppendFormat("  from {}s", plArgF(ToSeconds(static_cast<plInt64>(pClip->m_uiTrimStartTicks)), 2));
+      if (pClip->m_bLoop)
+        sLabel.Append("  loop");
+      if (pClip->m_bHoldLastFrame)
+        sLabel.Append("  hold");
+      clip.m_sLabel = sLabel;
+    }
+
+    // a muted clip, or any clip of a muted binding, plays nothing: it is drawn faint and says so
+    const bool bClipMuted = pClip != nullptr && pClip->m_bMuted;
+    if (bClipMuted || bLaneMuted)
+    {
+      clip.m_Color = Mix(plEditorUi::Background(), laneColor, 0.1f);
+      clip.m_TextColor = plEditorUi::Dim();
+
+      if (bClipMuted)
+        clip.m_sLabel = plStringBuilder(clip.m_sLabel, "  (muted)");
+    }
+
+    if (bLaneLocked)
+    {
+      clip.m_bCanMove = false;
+      clip.m_bCanTrimStart = false;
+      clip.m_bCanTrimEnd = false;
+    }
+
     ClipRef ref;
     ref.m_Guid = pClipObj->GetGuid();
     ref.m_iStart = iStart;
@@ -602,6 +682,7 @@ void plSequenceTrackView::AddEvents(plUInt32 uiLane, const plSequenceModel::Flat
     key.m_fTime = ToSeconds(iTick);
     key.m_Color = gameplay;
     key.m_sLabel = EventKeyLabel(pCpObj->GetTypeAccessor().GetValue("Event").ConvertTo<plString>());
+    key.m_bSelectable = !m_pModel->GetNode(row.m_iNode).m_bLocked;
 
     KeyRef ref;
     ref.m_TrackGuid = row.m_ObjectGuid;
@@ -641,6 +722,7 @@ void plSequenceTrackView::AddColorKeys(plUInt32 uiLane, const plSequenceModel::F
     key.m_fTime = ToSeconds(colorKey.m_iTick);
     key.m_Color = colorKey.m_Value;
     key.m_bSwatch = true;
+    key.m_bSelectable = !m_pModel->GetNode(row.m_iNode).m_bLocked;
 
     KeyRef ref;
     ref.m_TrackGuid = row.m_ObjectGuid;
@@ -652,12 +734,16 @@ void plSequenceTrackView::AddColorKeys(plUInt32 uiLane, const plSequenceModel::F
 
 void plSequenceTrackView::AddCurveKeys(plUInt32 uiLane, const plSequenceModel::FlatRow& row, plEngineTrackContent& ref_content)
 {
+  // keys of a locked row are drawn and cannot be picked, which is what keeps them from being moved or deleted
+  const bool bLocked = m_pModel->GetNode(row.m_iNode).m_bLocked;
+
   ForEachKey(row, [&](const plUuid& cpGuid, plInt64 iTick, double)
     {
     plEngineTrackKey& key = ref_content.m_Keys.ExpandAndGetRef();
     key.m_uiId = IdOf(cpGuid);
     key.m_uiLane = uiLane;
     key.m_fTime = ToSeconds(iTick);
+    key.m_bSelectable = !bLocked;
 
     KeyRef ref;
     ref.m_TrackGuid = row.m_ObjectGuid;
@@ -816,7 +902,11 @@ void plSequenceTrackView::OnViewEvent(const plEngineTrackViewEvent& e)
     case Type::MoveMarker:
     {
       plUuid markerGuid;
-      if (m_Markers.TryGetValue(e.m_uiId, markerGuid))
+      if (e.m_uiId == s_uiRangeInMarker || e.m_uiId == s_uiRangeOutMarker)
+      {
+        SetRangeEdge(e.m_uiId == s_uiRangeInMarker, SnapTick(ToTicks(e.m_fTime)));
+      }
+      else if (m_Markers.TryGetValue(e.m_uiId, markerGuid))
       {
         plCommandHistory* pHistory = pDoc->GetCommandHistory();
         pHistory->StartTransaction("Move Marker");
@@ -862,7 +952,12 @@ void plSequenceTrackView::OnViewEvent(const plEngineTrackViewEvent& e)
       ClipRef clip;
       plUuid markerGuid;
       if (m_Clips.TryGetValue(m_pView->GetSelectedClip(), clip))
-        RemoveObject(clip.m_bCut ? "Delete Camera Cut" : "Remove Clip", clip.m_Guid);
+      {
+        if (!pDoc->IsLocked(clip.m_Guid))
+          RemoveObject(clip.m_bCut ? "Delete Camera Cut" : "Remove Clip", clip.m_Guid);
+      }
+      else if (m_pView->GetSelectedMarker() == s_uiRangeInMarker || m_pView->GetSelectedMarker() == s_uiRangeOutMarker)
+        pDoc->SetPlaybackRange(0, 0);
       else if (m_Markers.TryGetValue(m_pView->GetSelectedMarker(), markerGuid))
         RemoveObject("Delete Marker", markerGuid);
       else
@@ -948,7 +1043,7 @@ void plSequenceTrackView::OnSelectionChanged()
 void plSequenceTrackView::OnEditClip(plUInt64 uiClip, double fStart, double fDuration)
 {
   ClipRef clip;
-  if (!m_Clips.TryGetValue(uiClip, clip))
+  if (!m_Clips.TryGetValue(uiClip, clip) || GetDocument()->IsLocked(clip.m_Guid))
     return;
 
   const plInt64 iStart = plMath::Max<plInt64>(0, ToTicks(fStart));
@@ -984,6 +1079,12 @@ void plSequenceTrackView::OnAddKey(plInt32 iLane, double fTime)
 
   const plSequenceModel::FlatRow row = *pRow;
   const plInt64 iTick = SnapTick(ToTicks(fTime));
+
+  if (m_pModel->GetNode(row.m_iNode).m_bLocked)
+  {
+    plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("This row is locked."), plTime::MakeFromSeconds(3));
+    return;
+  }
 
   // Events are named, and an unnamed one fires nothing, so the name is asked for up front. The row is
   // the sequence's event track or a binding's, whose keys go to the bound object.
@@ -1094,7 +1195,12 @@ void plSequenceTrackView::OnContextMenu(const plEngineTrackViewEvent& e)
   plEditorUiMenu menu;
 
   // what is under the pointer decides the menu; the view selected it already
-  if (e.m_Target == Target::Marker)
+  if (e.m_Target == Target::Marker && (e.m_uiId == s_uiRangeInMarker || e.m_uiId == s_uiRangeOutMarker))
+  {
+    auto& item = menu.AddAction("Clear Playback Range", MenuId::ClearRange, "Del");
+    item.m_sIcon = IconPath(Icon::Clear);
+  }
+  else if (e.m_Target == Target::Marker)
   {
     menu.AddAction("Rename Marker...", MenuId::RenameMarkerItem);
     menu.AddSeparator();
@@ -1121,9 +1227,35 @@ void plSequenceTrackView::OnContextMenu(const plEngineTrackViewEvent& e)
         menu.AddSeparator();
       }
 
+      const plSequenceClip* pClip = pDoc->GetClip(clip.m_Guid);
+      const bool bLocked = pDoc->IsLocked(clip.m_Guid);
+      const plInt64 iPlayhead = static_cast<plInt64>(pDoc->GetScrubberPosition());
+      const bool bPlayheadInside = iPlayhead > clip.m_iStart && iPlayhead < clip.m_iStart + clip.m_iDuration;
+
+      auto& split = menu.AddAction("Split at Playhead", MenuId::SplitClip, "S");
+      split.m_bEnabled = !bLocked && bPlayheadInside;
+      if (!bPlayheadInside)
+        split.m_sTooltip = "Move the playhead inside the clip first.";
+
+      menu.AddAction("Duplicate", MenuId::DuplicateClip, "Ctrl+D").m_bEnabled = !bLocked;
+      menu.AddAction("Copy", MenuId::CopyClipItem, "Ctrl+C").m_sIcon = IconPath(Icon::Copy);
+
+      auto& mute = menu.AddAction("Mute", MenuId::MuteClip, "M");
+      mute.m_sIcon = IconPath(Icon::Hidden);
+      mute.m_bCheckable = true;
+      mute.m_bChecked = pClip != nullptr && pClip->m_bMuted;
+      mute.m_bEnabled = !bLocked;
+
+      menu.AddSeparator();
+      auto& ripple = menu.AddAction("Ripple Delete", MenuId::RippleDeleteClip);
+      ripple.m_sTooltip = "Removes the clip and moves the later clips of this lane earlier by its length.";
+      ripple.m_bEnabled = !bLocked;
+      ripple.m_bDanger = true;
+
       auto& item = menu.AddAction("Delete Clip", MenuId::DeleteClip, "Del");
       item.m_sIcon = IconPath(Icon::Clear);
       item.m_bDanger = true;
+      item.m_bEnabled = !bLocked;
     }
   }
   else if (e.m_Target == Target::Key)
@@ -1169,8 +1301,28 @@ void plSequenceTrackView::OnContextMenu(const plEngineTrackViewEvent& e)
     auto& paste = menu.AddAction("Paste Keys at Playhead", MenuId::PasteKeys, "Ctrl+V");
     paste.m_bEnabled = !m_Clipboard.IsEmpty();
     menu.AddAction("Select All Keys", MenuId::SelectAll, "Ctrl+A");
+
+    // a copied clip goes onto the lane under the pointer when that lane holds clips of its kind
+    if (const plSequenceModel::FlatRow* pRow = GetRowOfLane(e.m_iLane); pRow != nullptr && pRow->IsClipLane())
+    {
+      menu.AddAction("Paste Clip Here", MenuId::PasteClipItem).m_bEnabled = pDoc->CanPasteClip() && !m_pModel->GetNode(pRow->m_iNode).m_bLocked;
+    }
+
     menu.AddSeparator();
     menu.AddAction("Add Marker Here...", MenuId::AddMarker).m_sIcon = IconPath(Icon::Bookmark);
+
+    // the part of the sequence Play runs and Loop repeats
+    menu.AddSeparator();
+    menu.AddAction("Start Playback Range Here", MenuId::RangeStartHere);
+    menu.AddAction("End Playback Range Here", MenuId::RangeEndHere);
+    menu.AddAction("Clear Playback Range", MenuId::ClearRange).m_bEnabled = pDoc->HasPlaybackRange();
+  }
+
+  // the clip lane under the pointer, selected so a pasted clip lands on it
+  if (const plSequenceModel::FlatRow* pRow = GetRowOfLane(e.m_iLane); pRow != nullptr && pRow->IsClipLane() && e.m_Target == Target::Empty)
+  {
+    const plSequenceModel::FlatRow row = *pRow;
+    SelectRow(row);
   }
 
   const plUInt64 uiTarget = e.m_uiId;
@@ -1235,7 +1387,171 @@ void plSequenceTrackView::OnContextMenu(const plEngineTrackViewEvent& e)
       case MenuId::AddMarker:
         AddMarkerAt(iTick);
         break;
+      case MenuId::SplitClip:
+        SplitSelectedClip();
+        break;
+      case MenuId::DuplicateClip:
+        DuplicateSelectedClip();
+        break;
+      case MenuId::RippleDeleteClip:
+        RippleDeleteSelectedClip();
+        break;
+      case MenuId::MuteClip:
+        ToggleSelectedClipMute();
+        break;
+      case MenuId::CopyClipItem:
+        CopySelectedClip();
+        break;
+      case MenuId::PasteClipItem:
+        PasteClipAt(iTick);
+        break;
+      case MenuId::RangeStartHere:
+        SetRangeEdge(true, iTick);
+        break;
+      case MenuId::RangeEndHere:
+        SetRangeEdge(false, iTick);
+        break;
+      case MenuId::ClearRange:
+        GetDocument()->SetPlaybackRange(0, 0);
+        break;
     } });
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Clips, the playback range and key navigation
+
+bool plSequenceTrackView::GetSelectedClip(ClipRef& out_clip) const
+{
+  // camera cuts are shots, not clips: they split by adding a cut
+  return m_Clips.TryGetValue(m_pView->GetSelectedClip(), out_clip) && !out_clip.m_bCut && !GetDocument()->IsLocked(out_clip.m_Guid);
+}
+
+void plSequenceTrackView::SplitSelectedClip()
+{
+  ClipRef clip;
+  if (!GetSelectedClip(clip))
+    return;
+
+  plSequenceAssetDocument* pDoc = GetDocument();
+  const plUuid newGuid = pDoc->SplitClip(clip.m_Guid, pDoc->GetScrubberPosition());
+  if (!newGuid.IsValid())
+    return;
+
+  // the second half is selected, so splitting again further along needs no click
+  Refresh();
+  m_pView->SetSelectedClip(IdOf(newGuid));
+  pDoc->GetSelectionManager()->SetSelection(pDoc->GetObjectManager()->GetObject(newGuid));
+}
+
+void plSequenceTrackView::DuplicateSelectedClip()
+{
+  ClipRef clip;
+  if (!GetSelectedClip(clip))
+    return;
+
+  plSequenceAssetDocument* pDoc = GetDocument();
+  const plUuid newGuid = pDoc->DuplicateClip(clip.m_Guid);
+  if (!newGuid.IsValid())
+    return;
+
+  Refresh();
+  m_pView->SetSelectedClip(IdOf(newGuid));
+  pDoc->GetSelectionManager()->SetSelection(pDoc->GetObjectManager()->GetObject(newGuid));
+}
+
+void plSequenceTrackView::RippleDeleteSelectedClip()
+{
+  ClipRef clip;
+  if (!GetSelectedClip(clip))
+    return;
+
+  GetDocument()->RippleDeleteClip(clip.m_Guid);
+  m_pView->ClearSelection();
+  Refresh();
+}
+
+void plSequenceTrackView::ToggleSelectedClipMute()
+{
+  ClipRef clip;
+  if (!GetSelectedClip(clip))
+    return;
+
+  plSequenceAssetDocument* pDoc = GetDocument();
+  pDoc->SetRowFlag(clip.m_Guid, "Muted", !pDoc->GetRowFlag(clip.m_Guid, "Muted"));
+}
+
+void plSequenceTrackView::CopySelectedClip()
+{
+  ClipRef clip;
+  if (!m_Clips.TryGetValue(m_pView->GetSelectedClip(), clip) || clip.m_bCut)
+    return;
+
+  plSequenceAssetDocument* pDoc = GetDocument();
+  const plDocumentObject* pClipObj = pDoc->GetObjectManager()->GetObject(clip.m_Guid);
+  if (pClipObj == nullptr || pClipObj->GetParent() == nullptr)
+    return;
+
+  pDoc->CopyClip(clip.m_Guid);
+  m_ClipCopyOwner = pClipObj->GetParent()->GetGuid();
+  m_bClipCopiedLast = true;
+}
+
+void plSequenceTrackView::PasteClipAt(plInt64 iTick)
+{
+  plSequenceAssetDocument* pDoc = GetDocument();
+  if (!pDoc->CanPasteClip())
+    return;
+
+  // the selected clip lane's owner, else where the clip came from
+  plUuid ownerGuid = m_ClipCopyOwner;
+  if (const plSequenceModel::FlatRow* pRow = GetSelectedRow(); pRow != nullptr && pRow->IsClipLane())
+    ownerGuid = pRow->m_ObjectGuid;
+
+  if (pDoc->GetObjectManager()->GetObject(ownerGuid) == nullptr || pDoc->IsLocked(ownerGuid))
+    return;
+
+  const plUuid newGuid = pDoc->PasteClip(ownerGuid, static_cast<plUInt64>(plMath::Max<plInt64>(0, iTick)));
+  if (!newGuid.IsValid())
+  {
+    plEditorUiServices::ShowAllDocumentsTemporaryStatusBarMessage(plFmt("That clip acts on an object, so it can only be pasted onto a binding."), plTime::MakeFromSeconds(4));
+    return;
+  }
+
+  Refresh();
+  m_pView->SetSelectedClip(IdOf(newGuid));
+  pDoc->GetSelectionManager()->SetSelection(pDoc->GetObjectManager()->GetObject(newGuid));
+}
+
+void plSequenceTrackView::JumpToNeighbourKey(bool bForward)
+{
+  plSequenceAssetDocument* pDoc = GetDocument();
+
+  // a selected track or vector row narrows the search to its own keys
+  plHybridArray<plUuid, 4> tracks;
+  if (const plSequenceModel::FlatRow* pRow = GetSelectedRow())
+  {
+    if (pRow->m_Kind == plSequenceModel::RowKind::VectorGroup)
+      tracks = pRow->m_AxisTracks;
+    else if (pRow->m_Kind == plSequenceModel::RowKind::Track)
+      tracks.PushBack(pRow->m_ObjectGuid);
+  }
+
+  plUInt64 uiTick = 0;
+  if (pDoc->FindNeighbourTick(pDoc->GetScrubberPosition(), bForward, tracks, uiTick) && m_OnScrubRequested)
+    m_OnScrubRequested(plMath::Min(uiTick, pDoc->GetDurationTicks()));
+}
+
+void plSequenceTrackView::SetRangeEdge(bool bStart, plInt64 iTick)
+{
+  plSequenceAssetDocument* pDoc = GetDocument();
+  const plUInt64 uiTick = static_cast<plUInt64>(plMath::Clamp<plInt64>(iTick, 0, static_cast<plInt64>(pDoc->GetDurationTicks())));
+  const plSequenceData* pData = pDoc->GetProperties();
+
+  // An end at or before the start is no range, so setting one edge past the other drops the other.
+  if (bStart)
+    pDoc->SetPlaybackRange(uiTick, pData->m_uiRangeEndTicks > uiTick ? pData->m_uiRangeEndTicks : 0);
+  else
+    pDoc->SetPlaybackRange(pData->m_uiRangeStartTicks < uiTick ? pData->m_uiRangeStartTicks : 0, uiTick);
 }
 
 void plSequenceTrackView::OnKeyPress(const plEditorUiKeyEvent& key)
@@ -1243,12 +1559,45 @@ void plSequenceTrackView::OnKeyPress(const plEditorUiKeyEvent& key)
   using Key = plEditorUiKeyEvent::Key;
   const bool bCtrl = key.m_uiModifiers == plEditorUiPointerEvent::Control;
 
-  if (bCtrl && key.m_Key == Key::Character && (key.m_uiCharacter == 'c' || key.m_uiCharacter == 'C'))
-    CopySelectedKeys();
-  else if (bCtrl && key.m_Key == Key::Character && (key.m_uiCharacter == 'v' || key.m_uiCharacter == 'V'))
-    PasteKeysAtPlayhead();
-  else if (bCtrl && key.m_Key == Key::Character && (key.m_uiCharacter == 'a' || key.m_uiCharacter == 'A'))
+  const bool bPlain = key.m_uiModifiers == 0;
+  const bool bCharacter = key.m_Key == Key::Character;
+  const plUInt32 uiLower = bCharacter ? plStringUtils::ToLowerChar(key.m_uiCharacter) : 0;
+  const bool bClipSelected = m_pView->GetSelectedClip() != 0;
+
+  if (bCtrl && uiLower == 'c')
+  {
+    // whichever is selected is what gets copied, and what Ctrl+V then pastes
+    if (bClipSelected)
+    {
+      CopySelectedClip();
+    }
+    else
+    {
+      CopySelectedKeys();
+      m_bClipCopiedLast = false;
+    }
+  }
+  else if (bCtrl && uiLower == 'v')
+  {
+    if (m_bClipCopiedLast)
+      PasteClipAt(SnapTick(static_cast<plInt64>(GetDocument()->GetScrubberPosition())));
+    else
+      PasteKeysAtPlayhead();
+  }
+  else if (bCtrl && uiLower == 'a')
     SelectAllKeys();
+  else if (bCtrl && uiLower == 'd' && bClipSelected)
+    DuplicateSelectedClip();
+  else if (bPlain && uiLower == 's' && bClipSelected)
+    SplitSelectedClip();
+  else if (bPlain && uiLower == 'm' && bClipSelected)
+    ToggleSelectedClipMute();
+  else if (bPlain && uiLower == 'i')
+    SetRangeEdge(true, static_cast<plInt64>(GetDocument()->GetScrubberPosition()));
+  else if (bPlain && uiLower == 'o')
+    SetRangeEdge(false, static_cast<plInt64>(GetDocument()->GetScrubberPosition()));
+  else if (bPlain && (key.m_Key == Key::PageUp || key.m_Key == Key::PageDown))
+    JumpToNeighbourKey(key.m_Key == Key::PageDown);
   else if ((key.m_Key == Key::Left || key.m_Key == Key::Right) && key.m_uiModifiers == 0 && !m_pView->GetSelectedKeys().IsEmpty())
   {
     // nudge the whole selection by a frame, which is how a beat gets fixed without a mouse
@@ -1486,8 +1835,8 @@ void plSequenceTrackView::PasteKeysAtPlayhead()
   plDynamicArray<plUInt64> pasted;
   for (const CopiedKey& copied : m_Clipboard)
   {
-    // The track may have been deleted between copy and paste; that key is dropped.
-    if (pDoc->GetObjectManager()->GetObject(copied.m_TrackGuid) == nullptr)
+    // The track may have been deleted or locked between copy and paste; that key is dropped.
+    if (pDoc->GetObjectManager()->GetObject(copied.m_TrackGuid) == nullptr || pDoc->IsLocked(copied.m_TrackGuid))
       continue;
 
     const plInt64 iTick = iBase + copied.m_iOffsetTicks;

@@ -39,7 +39,11 @@ public:
     ClipLane,      ///< clips of one kind on a binding; the guid is the binding
     CameraCutLane, ///< the sequence-level camera cut row, which has no object
     EventLane,     ///< the sequence-level event track row; the guid is the event track object
+    Folder,        ///< a named group of bindings; the guid is derived from the name (FolderGuid)
   };
+
+  /// \brief The guid a folder's row answers to. Folders are not objects: a folder exists while a binding names it.
+  static plUuid FolderGuid(plStringView sFolder);
 
   explicit plSequenceModel(plSequenceAssetDocument* pDocument);
   ~plSequenceModel();
@@ -62,6 +66,13 @@ public:
 
     /// ClipLane only: which clips of the binding this lane holds.
     plEnum<plSequenceClipKind> m_ClipKind;
+
+    // Bindings and tracks: the editing flags, also listed in the sub-text. A row under a muted or locked binding
+    // carries the flag too.
+    bool m_bMuted = false;
+    bool m_bLocked = false;
+    bool m_bSolo = false;
+    bool m_bGlobalTrack = false; ///< Track only: a sequence-level track (fade, time dilation, console variable)
   };
 
   /// \brief The flattened visible row list, which is the row space the timeline canvas paints in.
@@ -75,7 +86,8 @@ public:
     plUInt8 m_uiDepth = 0; ///< 0 for bindings and sequence lanes, 1 under a binding, 2 under a vector group
 
     /// Header-styled rows: they carry no keys of their own kind and are painted as lane headers.
-    bool IsBinding() const { return m_Kind == RowKind::Binding || m_Kind == RowKind::CameraCutLane || m_Kind == RowKind::EventLane; }
+    bool IsBinding() const { return m_Kind == RowKind::Binding || m_Kind == RowKind::CameraCutLane || m_Kind == RowKind::EventLane || m_Kind == RowKind::Folder; }
+    bool IsFolder() const { return m_Kind == RowKind::Folder; }
     bool IsCameraCutLane() const { return m_Kind == RowKind::CameraCutLane; }
     bool IsClipLane() const { return m_Kind == RowKind::ClipLane; }
     bool IsEventLane() const { return m_Kind == RowKind::EventLane; }

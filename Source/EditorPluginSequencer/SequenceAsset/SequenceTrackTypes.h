@@ -22,6 +22,11 @@ enum class plSequenceTrackLane : plUInt8
   Transform,  ///< Position, Rotation and Scale vector groups
   Property,   ///< a float curve on a component property
   Color,      ///< colour keys
+
+  // sequence-level curves, see plSequenceGlobalTrackKind
+  Fade,            ///< screen fade amount
+  TimeDilation,    ///< world clock speed
+  ConsoleVariable, ///< a numeric console variable
 };
 
 /// \brief One kind of track: its name, where it can live, how its row looks and what it holds.

@@ -33,7 +33,7 @@ public:
 
   /// \brief Which ffmpeg encoder implements this codec on this machine, or empty if none does.
   /// AV1 in particular has several, and the fast one is not always present.
-  static plStringView ResolveEncoderName(plVideoCodec::Enum codec);
+  static plStringView ResolveEncoderName(plSequenceVideoCodec::Enum codec);
 
 private:
   plVideoEncoderDesc m_Desc;

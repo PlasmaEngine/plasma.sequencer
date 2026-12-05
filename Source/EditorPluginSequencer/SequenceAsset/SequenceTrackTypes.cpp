@@ -29,7 +29,7 @@ namespace
       };
 
       // sequence tracks first, in the order the outliner pins them to the top
-      add("Camera Cuts", "Shots by camera; overlaps blend, the lane's ends blend with gameplay", "Rendering", IconPath(Icon::Camera),
+      add("Camera Cuts", "Shots by camera, each with its transition in: cut, camera blend, dissolve, dip, wipe or push. The lane's ends blend with gameplay", "Rendering", IconPath(Icon::Camera),
         plSequenceTrackFamily::Sequence, plSequenceTrackLane::CameraCuts, -1, true);
       add("Dialogue", "Spoken lines with subtitles and an optional voice line", "UI", ":/TypeIcons/SequenceDialogue.svg",
         plSequenceTrackFamily::Both, plSequenceTrackLane::Clips, plSequenceClipKind::DialogueLine, true);

@@ -12,7 +12,7 @@ PackageInfo
 	// ---- identity -------------------------------------------------------------
 	// 0.x until the editor has had a full visual pass; 1.0.0 follows that pass.
 	string %Id{"plasma.sequencer"}
-	string %Version{"0.6.0"}
+	string %Version{"0.7.0"}
 	string %Publisher{"PlasmaTechnology"}
 	string %License{"MIT"}
 	string %Homepage{"https://plasmagameengine.com"}
@@ -32,7 +32,9 @@ PackageInfo
 	string %Category{"Tools"}
 	string %Description{"Multi-object cinematic timeline for building in-game cutscenes: a Sequence asset whose tracks animate transforms and component properties of many scene objects, cut between cameras, and trigger events, animation clips and audio - with editor preview and a runtime player component.
 
-Track types: Camera Cuts (with blends from and back to the gameplay camera), Dialogue (subtitled lines with voice), Shots (sub-sequences on the parent's clock), Events (with parameters, per sequence or per object), Audio, Transform, Property, Colour, Animation (posed from the playhead, with blends, looping and hold), Activation, Fade, Time Dilation and Console Variable. Bindings can spawn their object from a prefab and can be pointed at other objects at runtime.
+Track types: Camera Cuts (each shot comes in by a cut, camera blend, dissolve, dip to colour, wipe or push; the lane blends from and back to the gameplay camera), Dialogue (subtitled lines with voice), Shots (sub-sequences on the parent's clock), Events (with parameters, per sequence or per object), Audio, Transform, Property, Colour, Animation (posed from the playhead, with blends, looping and hold), Activation, Fade, Time Dilation and Console Variable. Bindings can spawn their object from a prefab and can be pointed at other objects at runtime.
+
+Curves are edited inline in the track rows, any row can be soloed, and the selected rows can be isolated.
 
 Renders to numbered PNG, EXR or JPG frames and to video, with several samples per frame, from the editor or from the command line."}
 	string %Icon{"Branding/SequencerIcon.png"}
@@ -46,6 +48,10 @@ Renders to numbered PNG, EXR or JPG frames and to video, with several samples pe
 	string %RuntimePlugins{"plSequencerPlugin"}
 	string %PackageDependencies{}
 
+	// ---- assets ---------------------------------------------------------------
+	// Mounted as a data directory, so the transition shader loads as "Shaders/Sequencer/SequenceTransition.plShader".
+	Mount { string %Path{"Assets"} string %RootName{"plasma.sequencer"} bool %Writable{false} }
+
 	// ---- components -----------------------------------------------------------
 	Component { string %Name{"manifest"} string %Platform{"any"} }
 	Component { string %Name{"runtime-win64"} string %Platform{"win64"} }
@@ -56,4 +62,5 @@ Renders to numbered PNG, EXR or JPG frames and to video, with several samples pe
 	Component { string %Name{"banner"} string %Platform{"any"} }
 	// The editor plugin's icons, found under their ids (":/AssetIcons/Sequence.svg") in EditorIcons.
 	Component { string %Name{"tool"} string %Platform{"any"} string %Path{"EditorIcons"} }
+	Component { string %Name{"assets"} string %Platform{"any"} }
 }

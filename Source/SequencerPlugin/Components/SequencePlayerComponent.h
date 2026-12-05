@@ -9,6 +9,8 @@
 #include <SequencerPlugin/Resources/SequenceResource.h>
 #include <SequencerPlugin/SequencerPluginDLL.h>
 
+class plCameraComponent;
+
 class plCVar;
 
 /// \brief Sent by plSequencePlayerComponent when playback reaches the end of the sequence
@@ -352,6 +354,8 @@ protected:
     plComponentHandle m_hCamera;
     plUInt64 m_uiStartTick = 0;
     plUInt64 m_uiBlendInTicks = 0;
+    plUInt32 m_uiDescIndex = 0;                     ///< the cut in the compiled cut list
+    plEnum<plSequenceTransitionType> m_Transition; ///< only a camera blend moves the camera
   };
 
   plUniquePtr<plSequenceResourceDescriptor> m_pPlayingDesc;
@@ -422,4 +426,20 @@ protected:
   bool m_bFreshStart = true;
 
   plEventMessageSender<plMsgSequenceFade> m_FadeMsgSender; // [ event ]
+
+  // ---- camera cut transitions (0.7.0) ----
+
+  /// Dips, dissolves, wipes and pushes at the playhead. A dip covers the view through the fade cover; the others
+  /// show the outgoing camera's picture over the view.
+  void ApplyTransitions(plUInt64 uiTick);
+
+  /// The fade cover shows the stronger of the fade tracks and a dip, and reports changes to it.
+  void UpdateFadeCover(float fDip, const plColor& dipColor);
+
+  /// The camera of the cut at an index of the compiled cut list, nullptr if it found none.
+  const plCameraComponent* FindCutCamera(plInt32 iDescIndex) const;
+
+  plUniquePtr<class plSequenceTransitionCompositor> m_pTransitionCompositor; ///< created with the first picture transition
+  float m_fTrackFade = 0.0f;                                                  ///< what the fade tracks alone cover
+  plColor m_TrackFadeColor = plColor::Black;
 };

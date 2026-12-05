@@ -3,6 +3,7 @@
 #include <EditorEngineProcessFramework/EngineProcess/EngineProcessDocumentContext.h>
 #include <EnginePluginSequencer/EnginePluginSequencerDLL.h>
 #include <SequencerPlugin/Playback/SequenceAnimPoser.h>
+#include <SequencerPlugin/Playback/SequenceTransitionCompositor.h>
 
 /// \brief Engine-process document context for Sequence assets.
 ///
@@ -141,4 +142,18 @@ private:
   float m_fFadePreview = 0.0f; ///< 0 for no fade
   plColor m_FadePreviewColor = plColor::Black;
   plUInt64 m_uiFadeFrame = plMath::MaxValue<plUInt64>(); ///< render frame the fade was last queued for
+
+  /// The views a preview cover (fade, dip, transition) is drawn over: the editor's viewports, and while rendering to
+  /// disk the thumbnail view the frames are captured from.
+  void GetPreviewTargetViews(bool bViewports, plHybridArray<plViewHandle, 4>& out_views) const;
+
+  /// Shows the dissolve, wipe or push the editor resolved at the playhead, or hides it.
+  void UpdateTransitionPreview();
+
+  plUniquePtr<plSequenceTransitionCompositor> m_pTransitionCompositor;
+  plSequenceTransitionState m_TransitionPreview;
+  plUuid m_TransitionOutgoing; ///< the outgoing cut's camera object
+  plUuid m_TransitionIncoming; ///< the incoming cut's camera object, for a push
+  bool m_bTransitionOverViewports = false; ///< the editor's viewports look through the cut cameras (pilot)
+  plEngineProcessViewContext* m_pThumbnailView = nullptr; ///< the view a render to disk captures, while it exists
 };

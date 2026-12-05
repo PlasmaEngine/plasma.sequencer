@@ -26,9 +26,11 @@ public:
   plColorGradientAssetData m_ColorGradient;
 
   /// A muted track is left out of the preview and of the compiled sequence. A locked track cannot be edited in the
-  /// timeline.
+  /// timeline. While anything in the sequence is soloed, only soloed rows (and what they contain) are previewed; solo
+  /// never changes the compiled sequence.
   bool m_bMuted = false;
   bool m_bLocked = false;
+  bool m_bSolo = false;
 
   /// Sequence-level tracks only (the ones in plSequenceData::m_GlobalTracks): what the curve drives. They belong to
   /// no binding and use m_FloatCurve; the fields above the curve stay empty.
@@ -193,6 +195,9 @@ public:
   bool m_bLocked = false;
   bool m_bSolo = false;
 
+  /// The clip lanes that are soloed, as values from m_ClipLanes. Preview only, like m_bSolo.
+  plDynamicArray<plUInt8> m_SoloLanes;
+
   /// The outliner folder the binding is shown in; empty for none. Editorial only.
   plString m_sFolder;
 };
@@ -210,11 +215,18 @@ public:
   plString m_sCameraObjectPath; ///< Named-object search path of the camera object.
   plUInt64 m_uiStartTick = 0;
 
-  /// How far this shot extends. A cut stays the active camera until the next one starts regardless,
-  /// so this only decides the tail: drag it past the next cut's start and the overlap is the blend.
-  /// Authoring a crossfade by overlapping two shots is how a timeline should express it - a blend
-  /// length typed into a field is the same information with the shape hidden.
+  /// How far this shot's block is drawn. A cut stays the active camera until the next one starts regardless.
   plUInt64 m_uiDurationTicks = 2 * plSequenceTicksPerSecond;
+
+  // Version 2: how this cut takes over from the one before it. Sequences from 0.6.0 that overlapped two shots load
+  // with a camera blend over the overlap (see the plSequenceData version 3 patch).
+
+  plEnum<plSequenceTransitionType> m_Transition;
+  plUInt64 m_uiTransitionTicks = plSequenceTicksPerSecond / 2; ///< ignored by a cut
+  plEnum<plSequenceBlendCurve> m_TransitionEase;
+  plEnum<plSequenceTransitionDirection> m_TransitionDirection;
+  plColor m_TransitionColor = plColor::Black; ///< a dip's colour
+  float m_fTransitionSoftness = 0.1f;          ///< a wipe's soft edge, as a fraction of the screen
 };
 
 /// \brief A named time anchor on the ruler.
@@ -257,6 +269,9 @@ public:
   /// Which sequence-level clip lanes the outliner shows. Same editorial-only role as the per-binding
   /// list; see plSequenceBinding::m_ClipLanes.
   plDynamicArray<plUInt8> m_ClipLanes;
+
+  /// The sequence-level clip lanes that are soloed. Preview only; see plSequenceBinding::m_SoloLanes.
+  plDynamicArray<plUInt8> m_SoloLanes;
 
   /// Named time anchors on the ruler. Editorial only, like the clip lanes.
   plDynamicArray<plSequenceMarker*> m_Markers;
@@ -535,6 +550,13 @@ public:
   /// thumbnail inside an overlap shows the crossfade rather than the incoming camera outright.
   bool GetCutCameraAtTick(plInt64 iAtTick, plTransform& out_transform, float& out_fFov) const;
 
+  /// \brief The camera cuts as the runtime gets them, in time order, with their transitions. \a out_pSources, when
+  /// given, gets the cut each entry came from.
+  static void CompileCameraCuts(const plSequenceData* pData, plDynamicArray<plSequenceCameraCutDesc>& out_cuts, plDynamicArray<const plSequenceCameraCut*>* out_pSources = nullptr);
+
+  /// \brief The context object of one cut's camera, nullptr when its path does not resolve.
+  const plDocumentObject* ResolveCutCameraObject(const plDocumentObject* pCutObj) const;
+
   /// \brief World transform and FOV of one cut's camera, composed from the mirrored context.
   bool ResolveCutCamera(const plDocumentObject* pCutObj, plTransform& out_transform, float& out_fFov, plStringBuilder& out_sWhyNot) const;
 
@@ -585,8 +607,20 @@ public:
   void SetRowFlag(const plUuid& objectGuid, const char* szFlag, bool bValue);
   bool GetRowFlag(const plUuid& objectGuid, const char* szFlag) const;
 
-  /// \brief Whether a binding is audible in the preview: not muted, and soloed when anything is.
-  bool IsBindingPreviewed(const plSequenceBinding* pBinding) const;
+  /// \brief Whether any row of the sequence is soloed: a binding, a track, or a clip lane.
+  bool IsAnythingSoloed() const;
+
+  /// \brief Whether a track drives the preview: neither it nor its binding is muted, and while anything is soloed,
+  /// it or its binding is. \a pBinding is null for a sequence-level track.
+  bool IsTrackPreviewed(const plSequenceBinding* pBinding, const plSequenceTrack* pTrack) const;
+
+  /// \brief Whether a clip plays in the preview, by the same rule as IsTrackPreviewed. A clip's lane is soloed
+  /// through its owner's SoloLanes. \a pBinding is null for a sequence-level clip.
+  bool IsClipPreviewed(const plSequenceBinding* pBinding, const plSequenceClip* pClip) const;
+
+  /// \brief Solos or unsolos one clip lane of a binding or of the sequence itself, undoable.
+  void SetLaneSolo(const plUuid& ownerGuid, plUInt8 uiLaneKind, bool bSolo);
+  bool IsLaneSoloed(const plUuid& ownerGuid, plUInt8 uiLaneKind) const;
 
   /// \brief Whether the object, or the binding it belongs to, is locked against timeline edits.
   bool IsLocked(const plUuid& objectGuid) const;
@@ -704,6 +738,7 @@ private:
   plMap<plUuid, plString> m_LastAnimPreview;   ///< bound object -> the pose description last sent
   plMap<plUuid, bool> m_LastActivationPreview; ///< bound object -> the active state last sent
   plString m_sLastFadePreview;
+  plString m_sLastTransitionPreview; ///< the dissolve, wipe or push last sent, empty for none
 
   /// A copied clip: its concrete type and every reflected value it had.
   struct ClipClipboard

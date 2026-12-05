@@ -286,18 +286,100 @@ bool plSequenceAssetDocument::GetRowFlag(const plUuid& objectGuid, const char* s
   return pObj->GetTypeAccessor().GetValue(szFlag).ConvertTo<bool>();
 }
 
-bool plSequenceAssetDocument::IsBindingPreviewed(const plSequenceBinding* pBinding) const
+bool plSequenceAssetDocument::IsAnythingSoloed() const
 {
-  if (pBinding->m_bMuted)
-    return false;
+  const plSequenceData* pData = GetProperties();
+  if (!pData->m_SoloLanes.IsEmpty())
+    return true;
 
-  for (const plSequenceBinding* pOther : GetProperties()->m_Bindings)
+  for (const plSequenceTrack* pTrack : pData->m_GlobalTracks)
   {
-    if (pOther->m_bSolo)
-      return pBinding->m_bSolo;
+    if (pTrack->m_bSolo)
+      return true;
   }
 
-  return true;
+  for (const plSequenceBinding* pBinding : pData->m_Bindings)
+  {
+    if (pBinding->m_bSolo || !pBinding->m_SoloLanes.IsEmpty())
+      return true;
+
+    for (const plSequenceTrack* pTrack : pBinding->m_Tracks)
+    {
+      if (pTrack->m_bSolo)
+        return true;
+    }
+  }
+
+  return false;
+}
+
+bool plSequenceAssetDocument::IsTrackPreviewed(const plSequenceBinding* pBinding, const plSequenceTrack* pTrack) const
+{
+  if (pTrack->m_bMuted || (pBinding != nullptr && pBinding->m_bMuted))
+    return false;
+
+  if (!IsAnythingSoloed())
+    return true;
+
+  return pTrack->m_bSolo || (pBinding != nullptr && pBinding->m_bSolo);
+}
+
+bool plSequenceAssetDocument::IsClipPreviewed(const plSequenceBinding* pBinding, const plSequenceClip* pClip) const
+{
+  if (pClip->m_bMuted || (pBinding != nullptr && pBinding->m_bMuted))
+    return false;
+
+  if (!IsAnythingSoloed())
+    return true;
+
+  if (pBinding != nullptr && pBinding->m_bSolo)
+    return true;
+
+  const plDynamicArray<plUInt8>& soloLanes = pBinding != nullptr ? pBinding->m_SoloLanes : GetProperties()->m_SoloLanes;
+  return soloLanes.Contains(static_cast<plUInt8>(pClip->m_Kind.GetValue()));
+}
+
+void plSequenceAssetDocument::SetLaneSolo(const plUuid& ownerGuid, plUInt8 uiLaneKind, bool bSolo)
+{
+  const plDocumentObject* pOwnerObj = GetObjectManager()->GetObject(ownerGuid);
+  if (pOwnerObj == nullptr || pOwnerObj->GetType()->FindPropertyByName("SoloLanes") == nullptr)
+    return;
+
+  plInt32 iIndex = -1;
+  const plInt32 iCount = pOwnerObj->GetTypeAccessor().GetCount("SoloLanes");
+  for (plInt32 i = 0; i < iCount; ++i)
+  {
+    if (pOwnerObj->GetTypeAccessor().GetValue("SoloLanes", i).ConvertTo<plInt64>() == (plInt64)uiLaneKind)
+      iIndex = i;
+  }
+
+  if ((iIndex >= 0) == bSolo)
+    return;
+
+  plObjectCommandAccessor accessor(GetCommandHistory());
+  plObjectAccessorBase& acc = accessor;
+  acc.StartTransaction("Set Solo");
+  if (bSolo)
+    PL_VERIFY(acc.InsertValueByName(pOwnerObj, "SoloLanes", uiLaneKind, -1).Succeeded(), "");
+  else
+    PL_VERIFY(acc.RemoveValueByName(pOwnerObj, "SoloLanes", iIndex).Succeeded(), "");
+  acc.FinishTransaction();
+}
+
+bool plSequenceAssetDocument::IsLaneSoloed(const plUuid& ownerGuid, plUInt8 uiLaneKind) const
+{
+  const plDocumentObject* pOwnerObj = GetObjectManager()->GetObject(ownerGuid);
+  if (pOwnerObj == nullptr || pOwnerObj->GetType()->FindPropertyByName("SoloLanes") == nullptr)
+    return false;
+
+  const plInt32 iCount = pOwnerObj->GetTypeAccessor().GetCount("SoloLanes");
+  for (plInt32 i = 0; i < iCount; ++i)
+  {
+    if (pOwnerObj->GetTypeAccessor().GetValue("SoloLanes", i).ConvertTo<plInt64>() == (plInt64)uiLaneKind)
+      return true;
+  }
+
+  return false;
 }
 
 bool plSequenceAssetDocument::IsLocked(const plUuid& objectGuid) const
@@ -733,7 +815,7 @@ void plSequenceAssetDocument::SendClipStatePreview()
       continue;
 
     const plSequenceBinding* pBinding = static_cast<const plSequenceBinding*>(native.m_pObject);
-    if (pBinding->m_Clips.IsEmpty() || !IsBindingPreviewed(pBinding))
+    if (pBinding->m_Clips.IsEmpty())
       continue;
 
     const plDocumentObject* pBoundObj = ResolveBindingObject(bindingGuidVar.Get<plUuid>());
@@ -744,7 +826,7 @@ void plSequenceAssetDocument::SendClipStatePreview()
     plHybridArray<plSequenceClipDesc, 8> descs;
     for (const plSequenceClip* pClip : pBinding->m_Clips)
     {
-      if (!pClip->m_bMuted)
+      if (IsClipPreviewed(pBinding, pClip))
         FillClipDesc(pClip, descs.ExpandAndGetRef());
     }
 
@@ -827,7 +909,7 @@ void plSequenceAssetDocument::SendClipStatePreview()
   plColor fadeColor = plColor::Black;
   for (const plSequenceTrack* pTrack : pData->m_GlobalTracks)
   {
-    if (pTrack->m_bMuted || pTrack->m_GlobalKind != plSequenceGlobalTrackKind::Fade || pTrack->m_FloatCurve.m_ControlPoints.IsEmpty())
+    if (!IsTrackPreviewed(nullptr, pTrack) || pTrack->m_GlobalKind != plSequenceGlobalTrackKind::Fade || pTrack->m_FloatCurve.m_ControlPoints.IsEmpty())
       continue;
 
     const float fAmount = plMath::Clamp((float)pTrack->m_FloatCurve.Evaluate((plInt64)uiTick), 0.0f, 1.0f);
@@ -836,6 +918,56 @@ void plSequenceAssetDocument::SendClipStatePreview()
       fFade = fAmount;
       fadeColor = pTrack->m_GlobalColor;
     }
+  }
+
+  // camera cut transitions: a dip joins the fade cover, a dissolve, wipe or push is drawn by the engine process from
+  // the two cuts' cameras
+  plHybridArray<plSequenceCameraCutDesc, 8> cuts;
+  plHybridArray<const plSequenceCameraCut*, 8> cutSources;
+  CompileCameraCuts(pData, cuts, &cutSources);
+
+  plSequenceTransitionState transition;
+  plSequenceTransitionEval::Evaluate(cuts, uiTick, transition);
+
+  if (transition.m_fDip > fFade)
+  {
+    fFade = transition.m_fDip;
+    fadeColor = transition.m_DipColor;
+  }
+
+  plStringBuilder sTransition;
+  if (transition.HasPicture())
+  {
+    // the context objects of the two cuts' cameras, which is what the engine process knows them by
+    auto cameraGuid = [&](plInt32 iCut) -> plUuid
+    {
+      if (iCut < 0 || iCut >= (plInt32)cutSources.GetCount())
+        return plUuid();
+
+      const plDocumentObject* pCutObj = GetObjectManager()->GetObject(m_Context.GetObjectGUID(plGetStaticRTTI<plSequenceCameraCut>(), cutSources[iCut]));
+      const plDocumentObject* pCamera = pCutObj != nullptr ? ResolveCutCameraObject(pCutObj) : nullptr;
+      return pCamera != nullptr ? pCamera->GetGuid() : plUuid();
+    };
+
+    const plUuid outgoing = cameraGuid(transition.m_iOutgoingCut);
+    const plUuid incoming = cameraGuid(transition.m_iIncomingCut);
+
+    if (outgoing.IsValid())
+    {
+      plStringBuilder sOutgoing, sIncoming;
+      plConversionUtils::ToString(outgoing, sOutgoing);
+      if (incoming.IsValid())
+        plConversionUtils::ToString(incoming, sIncoming);
+
+      sTransition.SetFormat("{}|{}|{}|{}|{}|{}|{}", m_bPilotCamera ? 1 : 0, (plInt32)transition.m_Type, plArgF(transition.m_fProgress, 5),
+        (plInt32)transition.m_Direction, plArgF(transition.m_fSoftness, 4), sOutgoing, sIncoming);
+    }
+  }
+
+  if (sTransition != m_sLastTransitionPreview)
+  {
+    m_sLastTransitionPreview = sTransition;
+    send("SequenceTransitionPreview", sTransition);
   }
 
   plStringBuilder sFade;

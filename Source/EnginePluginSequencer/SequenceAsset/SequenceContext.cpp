@@ -172,6 +172,44 @@ void plSequenceContext::HandleMessage(const plEditorEngineDocumentMsg* pMsg)
 
       return;
     }
+
+    // "<pilot 0|1>|<type>|<progress>|<direction>|<softness>|<outgoing camera guid>|<incoming camera guid>", or empty
+    // when no dissolve, wipe or push is running. Shown every frame until it changes.
+    if (pConfig->m_sWhatToDo == "SequenceTransitionPreview")
+    {
+      plHybridArray<plStringView, 8> parts;
+      plStringView(pConfig->m_sValue).Split(true, parts, "|");
+
+      m_TransitionPreview = plSequenceTransitionState();
+      m_TransitionOutgoing = plUuid();
+      m_TransitionIncoming = plUuid();
+
+      if (parts.GetCount() == 7)
+      {
+        double v[4] = {};
+        bool bValid = true;
+        for (plUInt32 i = 0; i < 4; ++i)
+        {
+          plStringBuilder sPart = parts[i + 1];
+          bValid &= plConversionUtils::StringToFloat(sPart, v[i]).Succeeded();
+        }
+
+        if (bValid)
+        {
+          m_bTransitionOverViewports = parts[0] == plStringView("1");
+          m_TransitionPreview.m_Type = static_cast<plSequenceTransitionType::Enum>(static_cast<plInt32>(v[0]));
+          m_TransitionPreview.m_fProgress = plMath::Clamp(static_cast<float>(v[1]), 0.0f, 1.0f);
+          m_TransitionPreview.m_Direction = static_cast<plSequenceTransitionDirection::Enum>(static_cast<plInt32>(v[2]));
+          m_TransitionPreview.m_fSoftness = static_cast<float>(v[3]);
+          m_TransitionPreview.m_iOutgoingCut = 0;
+          m_TransitionPreview.m_iIncomingCut = 1;
+          m_TransitionOutgoing = plConversionUtils::ConvertStringToUuid(parts[5]);
+          m_TransitionIncoming = plConversionUtils::ConvertStringToUuid(parts[6]);
+        }
+      }
+
+      return;
+    }
   }
 
   plEngineProcessDocumentContext::HandleMessage(pMsg);
@@ -322,6 +360,7 @@ void plSequenceContext::OnThumbnailViewContextRequested()
 void plSequenceContext::OnDestroyThumbnailViewContext()
 {
   m_bCaptureInProgress = false;
+  m_pThumbnailView = nullptr;
 
   plEngineProcessDocumentContext::OnDestroyThumbnailViewContext();
 }
@@ -358,8 +397,8 @@ void plSequenceContext::UpdateDocumentContext()
     }
   }
 
-  // The fade track's cover, queued once per render frame for the same reason, and again only over the editor's
-  // viewports: a cut thumbnail of a faded moment would be a blank tile.
+  // The fade and dip cover, queued once per render frame for the same reason. Over the editor's viewports, and over
+  // the frames of a render to disk, but not over a cut thumbnail: one of a faded moment would be a blank tile.
   if (m_fFadePreview > 0.0f && m_uiFadeFrame != plRenderWorld::GetFrameCounter())
   {
     m_uiFadeFrame = plRenderWorld::GetFrameCounter();
@@ -367,14 +406,66 @@ void plSequenceContext::UpdateDocumentContext()
     plColor color = m_FadePreviewColor;
     color.a = m_fFadePreview;
 
+    plHybridArray<plViewHandle, 4> views;
+    GetPreviewTargetViews(true, views);
+    for (const plViewHandle& hView : views)
+      plDebugRenderer::Draw2DRectangle(plDebugRendererContext(hView), plRectFloat(0.0f, 0.0f, 16384.0f, 16384.0f), 0.0f, color);
+  }
+
+  UpdateTransitionPreview();
+
+  plEngineProcessDocumentContext::UpdateDocumentContext();
+}
+
+void plSequenceContext::GetPreviewTargetViews(bool bViewports, plHybridArray<plViewHandle, 4>& out_views) const
+{
+  out_views.Clear();
+
+  if (bViewports)
+  {
     for (const plEngineProcessViewContext* pEditorView : m_ViewContexts)
     {
       if (pEditorView != nullptr)
-        plDebugRenderer::Draw2DRectangle(plDebugRendererContext(pEditorView->GetViewHandle()), plRectFloat(0.0f, 0.0f, 16384.0f, 16384.0f), 0.0f, color);
+        out_views.PushBack(pEditorView->GetViewHandle());
     }
   }
 
-  plEngineProcessDocumentContext::UpdateDocumentContext();
+  if (m_bRenderMode && m_pThumbnailView != nullptr)
+    out_views.PushBack(m_pThumbnailView->GetViewHandle());
+}
+
+void plSequenceContext::UpdateTransitionPreview()
+{
+  plWorld* pWorld = GetWorld();
+
+  // A free-flying editor camera must not get a cut's picture laid over it, so the viewports only show the
+  // transition while they look through the cut cameras.
+  plHybridArray<plViewHandle, 4> views;
+  GetPreviewTargetViews(m_bTransitionOverViewports, views);
+
+  if (pWorld == nullptr || !m_TransitionPreview.HasPicture() || views.IsEmpty())
+  {
+    if (m_pTransitionCompositor != nullptr)
+      m_pTransitionCompositor->Hide();
+    return;
+  }
+
+  auto findCamera = [&](const plUuid& objectGuid) -> const plCameraComponent*
+  {
+    plGameObject* pObject = nullptr;
+    const plCameraComponent* pCamera = nullptr;
+    if (objectGuid.IsValid() && pWorld->TryGetObject(GetContext().m_GameObjectMap.GetHandle(objectGuid), pObject))
+      pObject->TryGetComponentOfBaseType(pCamera);
+    return pCamera;
+  };
+
+  if (m_pTransitionCompositor == nullptr)
+    m_pTransitionCompositor = PL_DEFAULT_NEW(plSequenceTransitionCompositor);
+
+  PL_LOCK(pWorld->GetReadMarker());
+
+  m_pTransitionCompositor->SetTargetViews(views);
+  m_pTransitionCompositor->Show(pWorld, findCamera(m_TransitionOutgoing), findCamera(m_TransitionIncoming), m_TransitionPreview);
 }
 
 void plSequenceContext::PreviewAnimation(plStringView sValue)
@@ -605,6 +696,8 @@ void plSequenceContext::DestroyViewContext(plEngineProcessViewContext* pContext)
 
 bool plSequenceContext::UpdateThumbnailViewContext(plEngineProcessViewContext* pThumbnailViewContext)
 {
+  m_pThumbnailView = pThumbnailViewContext;
+
   if (!m_bThumbnailCameraValid)
   {
     plLog::Warning("Sequence thumbnail: no camera transform was sent before the request.");

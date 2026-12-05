@@ -143,5 +143,16 @@ private:
   plUInt32 m_uiValidate = 0;
   plDynamicArray<plSequenceIssue> m_Issues; ///< what the open findings menu lists
 
+  /// The bar under the transport while rows are isolated: how many show, solo them, show all again.
+  void CreateIsolateBar();
+  void UpdateIsolationState();
+
+  plEditorUiControlStrip* m_pIsolateBar = nullptr; ///< a child content, hidden unless isolating
+  plUInt32 m_uiIsolateCount = 0;
+  plUInt32 m_uiIsolateSolo = 0;
+  plUInt32 m_uiIsolateShowAll = 0;
+  plUInt32 m_uiCurves = 0;  ///< transport: curves of the selected rows, or of every row with none selected
+  plUInt32 m_uiIsolate = 0; ///< transport: isolate the selected rows, or show all again
+
   plEditorUiTimerGroup m_Timers; ///< opens the Render dialog after the click that asked for it
 };

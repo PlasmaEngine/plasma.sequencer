@@ -24,6 +24,22 @@ PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceBlendCurve, 1)
   PL_ENUM_CONSTANT(plSequenceBlendCurve::EaseOut),
 PL_END_STATIC_REFLECTED_ENUM;
 
+PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceTransitionType, 1)
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Cut),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::CameraBlend),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Dissolve),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::DipToColor),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Wipe),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Push),
+PL_END_STATIC_REFLECTED_ENUM;
+
+PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceTransitionDirection, 1)
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Left),
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Right),
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Up),
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Down),
+PL_END_STATIC_REFLECTED_ENUM;
+
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceResource, 1, plRTTIDefaultAllocator<plSequenceResource>)
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
@@ -210,7 +226,7 @@ namespace
 
 void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
 {
-  constexpr plUInt8 uiVersion = 7;
+  constexpr plUInt8 uiVersion = 8;
   inout_stream << uiVersion;
 
   inout_stream << m_uiFramesPerSecond;
@@ -222,6 +238,7 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
   // Version 6: typed events (sequence and per binding) replace the event track, clip trim and
   // dialogue fields, gameplay camera blend. Appended after the version 5 data.
   // Version 7: clip loop and hold, spawnable bindings, sequence-level tracks. Appended after the version 6 data.
+  // Version 8: camera cut transitions. Appended after the version 7 data.
   inout_stream << m_Bindings.GetCount();
   for (const plSequenceBindingDesc& binding : m_Bindings)
   {
@@ -305,6 +322,16 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
     track.m_Curve.Save(inout_stream);
     inout_stream << track.m_Color;
   }
+
+  // version 8: camera cut transitions
+  for (const plSequenceCameraCutDesc& cut : m_CameraCuts)
+  {
+    inout_stream << cut.m_Transition;
+    inout_stream << cut.m_TransitionEase;
+    inout_stream << cut.m_TransitionDirection;
+    inout_stream << cut.m_TransitionColor;
+    inout_stream << cut.m_fTransitionSoftness;
+  }
 }
 
 plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
@@ -312,7 +339,7 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
   plUInt8 uiVersion = 0;
   inout_stream >> uiVersion;
 
-  if (uiVersion < 1 || uiVersion > 7)
+  if (uiVersion < 1 || uiVersion > 8)
   {
     plLog::Error("Unsupported plSequenceResourceDescriptor version {0}", uiVersion);
     return PL_FAILURE;
@@ -454,6 +481,26 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
       track.m_Curve.SortControlPoints();
       track.m_Curve.CreateLinearApproximation();
       inout_stream >> track.m_Color;
+    }
+  }
+
+  if (uiVersion >= 8)
+  {
+    for (plSequenceCameraCutDesc& cut : m_CameraCuts)
+    {
+      inout_stream >> cut.m_Transition;
+      inout_stream >> cut.m_TransitionEase;
+      inout_stream >> cut.m_TransitionDirection;
+      inout_stream >> cut.m_TransitionColor;
+      inout_stream >> cut.m_fTransitionSoftness;
+    }
+  }
+  else
+  {
+    // before transitions a blend length could only mean a camera blend, so nothing that exists changes
+    for (plSequenceCameraCutDesc& cut : m_CameraCuts)
+    {
+      cut.m_Transition = cut.m_uiBlendInTicks > 0 ? plSequenceTransitionType::CameraBlend : plSequenceTransitionType::Cut;
     }
   }
 

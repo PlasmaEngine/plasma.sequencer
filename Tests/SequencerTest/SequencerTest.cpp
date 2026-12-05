@@ -12,6 +12,7 @@
 #include <SequencerPlugin/Capture/SequenceRenderQueue.h>
 #include <SequencerPlugin/Components/SequencePlayerComponent.h>
 #include <SequencerPlugin/Playback/SequenceClipEval.h>
+#include <SequencerPlugin/Playback/SequenceTransition.h>
 #include <SequencerPlugin/Resources/SequenceResource.h>
 
 #include <cstdio>
@@ -790,6 +791,7 @@ namespace
     cutC.m_sCameraObjectPath = "CamC";
     cutC.m_uiStartTick = 2 * Second;
     cutC.m_uiBlendInTicks = Second / 2;
+    cutC.m_Transition = plSequenceTransitionType::CameraBlend;
 
     plWorldDesc worldDesc("SequencerCutTest");
     plWorld world(worldDesc);
@@ -1179,6 +1181,193 @@ namespace
       }
     }
   }
+
+  plSequenceCameraCutDesc MakeCut(const char* szCamera, plUInt64 uiStart, plSequenceTransitionType::Enum transition = plSequenceTransitionType::Cut, plUInt64 uiLength = 0)
+  {
+    plSequenceCameraCutDesc cut;
+    cut.m_sCameraObjectPath = szCamera;
+    cut.m_uiStartTick = uiStart;
+    cut.m_Transition = transition;
+    cut.m_uiBlendInTicks = uiLength;
+    cut.m_TransitionEase = plSequenceBlendCurve::Linear;
+    return cut;
+  }
+
+  void TestTransitionEval()
+  {
+    plHybridArray<plSequenceCameraCutDesc, 8> cuts;
+    cuts.PushBack(MakeCut("A", 0));
+    cuts.PushBack(MakeCut("B", Second, plSequenceTransitionType::Dissolve, Second / 2));
+    cuts.PushBack(MakeCut("C", 2 * Second, plSequenceTransitionType::Wipe, Second / 2));
+    cuts.PushBack(MakeCut("D", 3 * Second, plSequenceTransitionType::DipToColor, Second));
+    cuts.PushBack(MakeCut("E", 4 * Second, plSequenceTransitionType::Push, Second / 2));
+    cuts.PushBack(MakeCut("F", 5 * Second, plSequenceTransitionType::CameraBlend, Second / 2));
+    cuts[2].m_TransitionDirection = plSequenceTransitionDirection::Right;
+    cuts[2].m_fTransitionSoftness = 0.2f;
+    cuts[3].m_TransitionColor = plColor::White;
+    cuts[4].m_TransitionDirection = plSequenceTransitionDirection::Up;
+
+    plSequenceTransitionState s;
+
+    plSequenceTransitionEval::Evaluate(cuts, Second / 2, s);
+    Check(!s.HasPicture() && s.m_fDip == 0.0f, "transitions: nothing between transitions");
+
+    plSequenceTransitionEval::Evaluate(cuts, Second + Second / 4, s);
+    Check(s.HasPicture() && s.m_Type == plSequenceTransitionType::Dissolve && s.m_iOutgoingCut == 0 && s.m_iIncomingCut == 1 && Near(s.m_fProgress, 0.5, 0.001),
+      "transitions: a dissolve mixes the cut before with its own, half way at half its length", s.m_fProgress);
+
+    plSequenceTransitionEval::Evaluate(cuts, Second + Second / 2, s);
+    Check(!s.HasPicture(), "transitions: a dissolve is over at the end of its length");
+
+    plSequenceTransitionEval::Evaluate(cuts, 2 * Second + Second / 10, s);
+    Check(s.m_Type == plSequenceTransitionType::Wipe && s.m_Direction == plSequenceTransitionDirection::Right && Near(s.m_fSoftness, 0.2, 0.0001) && Near(s.m_fProgress, 0.2, 0.001),
+      "transitions: a wipe carries its direction and soft edge", s.m_fProgress);
+
+    // the dip is centred on its cut: half its length before and after
+    plSequenceTransitionEval::Evaluate(cuts, 2 * Second + 3 * Second / 4, s);
+    Check(!s.HasPicture() && Near(s.m_fDip, 0.5, 0.001) && s.m_DipColor == plColor::White, "transitions: a dip begins before its cut, in its colour", s.m_fDip);
+
+    plSequenceTransitionEval::Evaluate(cuts, 3 * Second, s);
+    Check(Near(s.m_fDip, 1.0, 0.001), "transitions: a dip covers the screen on its cut", s.m_fDip);
+
+    plSequenceTransitionEval::Evaluate(cuts, 3 * Second + Second / 4, s);
+    Check(Near(s.m_fDip, 0.5, 0.001), "transitions: and uncovers it after", s.m_fDip);
+
+    plSequenceTransitionEval::Evaluate(cuts, 3 * Second + Second / 2, s);
+    Check(s.m_fDip == 0.0f, "transitions: a dip is over half its length after the cut");
+
+    plSequenceTransitionEval::Evaluate(cuts, 4 * Second + Second / 4, s);
+    Check(s.m_Type == plSequenceTransitionType::Push && s.m_iOutgoingCut == 3 && s.m_iIncomingCut == 4 && s.m_Direction == plSequenceTransitionDirection::Up,
+      "transitions: a push names both cuts and its direction");
+
+    plSequenceTransitionEval::Evaluate(cuts, 5 * Second + Second / 4, s);
+    Check(!s.HasPicture() && s.m_fDip == 0.0f, "transitions: a camera blend needs no second picture");
+
+    plUInt64 uiStart = 0, uiEnd = 0;
+    plSequenceTransitionEval::GetWindow(cuts[3], uiStart, uiEnd);
+    Check(uiStart == 2 * Second + Second / 2 && uiEnd == 3 * Second + Second / 2, "transitions: a dip's window is centred on its cut");
+    plSequenceTransitionEval::GetWindow(cuts[1], uiStart, uiEnd);
+    Check(uiStart == Second && uiEnd == Second + Second / 2, "transitions: a dissolve's window starts on its cut");
+
+    // the first cut comes from gameplay, which the gameplay blend covers
+    plHybridArray<plSequenceCameraCutDesc, 2> first;
+    first.PushBack(MakeCut("A", 0, plSequenceTransitionType::Dissolve, Second));
+    plSequenceTransitionEval::Evaluate(first, Second / 2, s);
+    Check(!s.HasPicture(), "transitions: the first cut has no cut to come from");
+
+    cuts[1].m_TransitionEase = plSequenceBlendCurve::EaseInOut;
+    plSequenceTransitionEval::Evaluate(cuts, Second + Second / 8, s);
+    Check(s.m_fProgress > 0.0f && s.m_fProgress < 0.25f, "transitions: ease in-out starts slower than linear", s.m_fProgress);
+  }
+
+  void TestTransitionPlayback()
+  {
+    plSequenceResourceDescriptor desc;
+    desc.m_uiDurationTicks = 3 * Second;
+    desc.m_CameraCuts.PushBack(MakeCut("CamA", 0));
+    desc.m_CameraCuts.PushBack(MakeCut("CamB", Second, plSequenceTransitionType::Dissolve, Second / 2));
+    desc.m_CameraCuts.PushBack(MakeCut("CamC", 2 * Second, plSequenceTransitionType::DipToColor, Second / 2));
+    desc.m_CameraCuts[2].m_TransitionColor = plColor::Red;
+
+    plWorldDesc worldDesc("SequencerTransitionTest");
+    plWorld world(worldDesc);
+    PL_LOCK(world.GetWriteMarker());
+
+    Scene scene = MakeScene(world, MakeResource(std::move(desc)));
+
+    auto addCamera = [&](const char* szName, const plVec3& vPosition, plCameraUsageHint::Enum hint)
+    {
+      plGameObject* pObject = AddObject(world, szName, nullptr, vPosition);
+      plCameraComponent* pCamera = nullptr;
+      plCameraComponent::CreateComponent(pObject, pCamera);
+      pCamera->SetUsageHint(hint);
+      return pCamera;
+    };
+
+    addCamera("Gameplay", plVec3(0, 0, 0), plCameraUsageHint::MainView);
+    addCamera("CamA", plVec3(10, 0, 0), plCameraUsageHint::None);
+    plCameraComponent* pB = addCamera("CamB", plVec3(20, 0, 0), plCameraUsageHint::None);
+    plCameraComponent* pC = addCamera("CamC", plVec3(40, 0, 0), plCameraUsageHint::None);
+
+    Step(world, 2);
+    scene.m_pPlayer->Play();
+
+    // 1.25 s, inside the dissolve: the view is the incoming camera at its own pose, and with no renderer nothing more
+    Step(world, 75);
+    Check(pB->GetUsageHint() == plCameraUsageHint::MainView && Near(pB->GetOwner()->GetGlobalPosition().x, 20.0, 0.01) && scene.m_pPlayer->GetFadeAmount() == 0.0f,
+      "transition playback: during a dissolve the incoming camera holds the view, unmoved");
+
+    // 1.9 s: the dip into C has started
+    Step(world, 39);
+    Check(scene.m_pPlayer->GetFadeAmount() > 0.0f && scene.m_pReceiver->m_fLastFade == scene.m_pPlayer->GetFadeAmount(),
+      "transition playback: a dip drives the fade cover and its message", scene.m_pPlayer->GetFadeAmount());
+
+    // 2.0 s: fully covered, and the cut has taken the view
+    Step(world, 6);
+    Check(Near(scene.m_pPlayer->GetFadeAmount(), 1.0, 0.05) && pC->GetUsageHint() == plCameraUsageHint::MainView, "transition playback: covered on the cut, which has taken the view",
+      scene.m_pPlayer->GetFadeAmount());
+
+    // 2.5 s: the dip is over
+    Step(world, 30);
+    Check(scene.m_pPlayer->GetFadeAmount() == 0.0f && scene.m_pReceiver->m_fLastFade == 0.0f, "transition playback: the cover lifts after the dip");
+
+    scene.m_pPlayer->Stop();
+    Check(scene.m_pPlayer->GetFadeAmount() == 0.0f, "transition playback: stop leaves no cover");
+  }
+
+  void TestTransitionFormat()
+  {
+    plSequenceResourceDescriptor desc;
+    desc.m_uiDurationTicks = 4 * Second;
+    desc.m_CameraCuts.PushBack(MakeCut("A", 0));
+    desc.m_CameraCuts.PushBack(MakeCut("B", Second, plSequenceTransitionType::Wipe, Second / 3));
+    desc.m_CameraCuts.PushBack(MakeCut("C", 2 * Second, plSequenceTransitionType::CameraBlend, Second / 4));
+    desc.m_CameraCuts[1].m_TransitionDirection = plSequenceTransitionDirection::Down;
+    desc.m_CameraCuts[1].m_TransitionEase = plSequenceBlendCurve::EaseOut;
+    desc.m_CameraCuts[1].m_TransitionColor = plColor::Green;
+    desc.m_CameraCuts[1].m_fTransitionSoftness = 0.35f;
+
+    plDefaultMemoryStreamStorage storage;
+    plMemoryStreamWriter writer(&storage);
+    desc.Save(writer);
+
+    {
+      plSequenceResourceDescriptor back;
+      plMemoryStreamReader reader(&storage);
+      const bool bOk = back.Load(reader).Succeeded() && back.m_CameraCuts.GetCount() == 3;
+      Check(bOk, "transition format: a saved sequence with transitions loads");
+
+      if (bOk)
+      {
+        const plSequenceCameraCutDesc& w = back.m_CameraCuts[1];
+        Check(w.m_Transition == plSequenceTransitionType::Wipe && w.m_uiBlendInTicks == Second / 3 && w.m_TransitionDirection == plSequenceTransitionDirection::Down &&
+                w.m_TransitionEase == plSequenceBlendCurve::EaseOut && w.m_TransitionColor == plColor::Green && w.m_fTransitionSoftness == 0.35f,
+          "transition format: type, length, direction, ease, colour and soft edge come back");
+        Check(back.m_CameraCuts[0].m_Transition == plSequenceTransitionType::Cut && back.m_CameraCuts[2].m_Transition == plSequenceTransitionType::CameraBlend,
+          "transition format: every cut keeps its own transition");
+      }
+    }
+
+    // The same sequence as version 7 wrote it: the version byte said 7, and the per-cut transition block at the end
+    // (three one-byte enums, a colour and a float) was not there. A cut with a blend length was a camera blend.
+    {
+      plDynamicArray<plUInt8> bytes;
+      bytes.SetCountUninitialized(storage.GetStorageSize32());
+      plMemoryStreamReader copy(&storage);
+      copy.ReadBytes(bytes.GetData(), bytes.GetCount());
+
+      constexpr plUInt32 uiTransitionBytes = 3 + sizeof(plColor) + sizeof(float);
+      bytes[0] = 7;
+      bytes.SetCount(bytes.GetCount() - 3 * uiTransitionBytes);
+
+      plRawMemoryStreamReader reader(bytes.GetData(), bytes.GetCount());
+      plSequenceResourceDescriptor back;
+      const bool bOk = back.Load(reader).Succeeded() && back.m_CameraCuts.GetCount() == 3;
+      Check(bOk && back.m_CameraCuts[0].m_Transition == plSequenceTransitionType::Cut && back.m_CameraCuts[1].m_Transition == plSequenceTransitionType::CameraBlend &&
+              back.m_CameraCuts[2].m_Transition == plSequenceTransitionType::CameraBlend && back.m_CameraCuts[1].m_uiBlendInTicks == Second / 3,
+        "transition format: a version 7 sequence loads its blends as camera blends and the rest as cuts");
+    }
+  }
 } // namespace
 
 int main(int argc, const char** argv)
@@ -1196,6 +1385,9 @@ int main(int argc, const char** argv)
     TestGlobalTracks();
     TestTimeDilation();
     TestCameraCuts();
+    TestTransitionEval();
+    TestTransitionPlayback();
+    TestTransitionFormat();
     TestSubSequences();
     TestCapture();
     TestRenderQueue();

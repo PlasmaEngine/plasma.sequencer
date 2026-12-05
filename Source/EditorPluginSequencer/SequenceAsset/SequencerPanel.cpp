@@ -50,6 +50,9 @@ namespace
     FadeColour,
     RenameVariable,
     ShowProperties,
+    ToggleCurve,
+    IsolateRows,
+    ShowAllRows,
     Issue = 5000, ///< + index into the validator's findings
   };
 
@@ -87,6 +90,7 @@ plSequencerPanel::plSequencerPanel(plSequenceAssetDocument* pDocument)
   ConnectTrackView();
 
   CreateStatusRow();
+  CreateIsolateBar();
 
   m_pModel->m_Events.AddEventHandler(plMakeDelegate(&plSequencerPanel::OnModelEvent, this));
   m_pDocument->m_SequenceEvents.AddEventHandler(plMakeDelegate(&plSequencerPanel::SequenceEventHandler, this));
@@ -106,15 +110,21 @@ void plSequencerPanel::OnUiUpdate()
   if (!IsReady())
     return;
 
-  // the transport and the status row are as high as their rows, the timeline takes the rest
+  // the transport, the isolate bar and the status row are as high as their rows, the timeline takes the rest
   const plVec2 vSize = GetSurface()->GetLogicalSize();
   const float fTransport = m_pTransport->GetHeight();
+  const float fIsolate = m_pTrackView->IsIsolating() ? m_pIsolateBar->GetHeight() : 0.0f;
   const float fStatus = m_pStatus->GetHeight();
-  const float fTimeline = plMath::Max(vSize.y - fTransport - fStatus, 0.0f);
+  const float fTimeline = plMath::Max(vSize.y - fTransport - fIsolate - fStatus, 0.0f);
 
   SetChildRect(m_pTransport, plRectFloat(0, 0, vSize.x, fTransport));
-  SetChildRect(m_pTimeline, plRectFloat(0, fTransport, vSize.x, fTimeline));
-  SetChildRect(m_pStatus, plRectFloat(0, fTransport + fTimeline, vSize.x, fStatus));
+  SetChildRect(m_pIsolateBar, plRectFloat(0, fTransport, vSize.x, fIsolate)); // empty, so hidden, unless isolating
+  SetChildRect(m_pTimeline, plRectFloat(0, fTransport + fIsolate, vSize.x, fTimeline));
+  SetChildRect(m_pStatus, plRectFloat(0, fTransport + fIsolate + fTimeline, vSize.x, fStatus));
+
+  // curves are also shown from the heads' C toggles and the C key
+  if (m_pTransport->IsChecked(m_uiCurves) != m_pTrackView->IsAnyCurveShown())
+    m_pTransport->SetChecked(m_uiCurves, m_pTrackView->IsAnyCurveShown());
 }
 
 void plSequencerPanel::ConnectTrackView()
@@ -134,6 +144,38 @@ void plSequencerPanel::ConnectTrackView()
   { ShowAddTrackMenu(vPosition); };
   m_pTrackView->m_OnRowDeleteRequested = [this]()
   { OnDeleteSelected(); };
+  m_pTrackView->m_OnIsolationChanged = [this]()
+  { UpdateIsolationState(); };
+}
+
+void plSequencerPanel::CreateIsolateBar()
+{
+  using plEditorUi::Icon;
+
+  m_pIsolateBar = static_cast<plEditorUiControlStrip*>(AddChild(plUniquePtr<plEditorUiContent>(PL_DEFAULT_NEW(plEditorUiControlStrip))));
+  m_uiIsolateCount = m_pIsolateBar->AddLabel("Isolated 0 of 0 rows", 200.0f);
+  m_uiIsolateSolo = m_pIsolateBar->AddIconTextButton(Icon::Follow, "Solo these too", "Solo the isolated rows, so the preview plays only what is shown.");
+  m_uiIsolateShowAll = m_pIsolateBar->AddIconTextButton(Icon::Visible, "Show all", "Show every row again. [Shift]+I");
+  m_pIsolateBar->AddHint("Isolation is a view setting: the sequence and the game are unchanged.");
+
+  m_pIsolateBar->m_OnChanged = [this](plUInt32 uiControl, plInt32)
+  {
+    if (uiControl == m_uiIsolateSolo)
+      m_pTrackView->SoloIsolatedRows();
+    else if (uiControl == m_uiIsolateShowAll)
+      m_pTrackView->ShowAllRows();
+  };
+}
+
+void plSequencerPanel::UpdateIsolationState()
+{
+  plUInt32 uiIsolated = 0, uiTotal = 0;
+  m_pTrackView->GetIsolationCounts(uiIsolated, uiTotal);
+
+  plStringBuilder s;
+  s.SetFormat("Isolated {} of {} rows", uiIsolated, uiTotal);
+  m_pIsolateBar->SetText(m_uiIsolateCount, s);
+  m_pTransport->SetChecked(m_uiIsolate, m_pTrackView->IsIsolating());
 }
 
 void plSequencerPanel::ReportTrackSelection()
@@ -169,6 +211,11 @@ void plSequencerPanel::CreateTransport()
   // authoring first, then playback, recording and rendering, then time, snapping and length
   m_uiAddBinding = m_pTransport->AddIconTextButton(Icon::Add, "Binding", "Add a binding for the object selected in the Scenegraph panel.");
   m_uiAddTrack = m_pTransport->AddIconTextButton(Icon::Add, "Track", "Add a track to the selected binding.");
+  m_pTransport->AddSeparator();
+
+  // how the rows show: their curves in the lanes, and only some of them
+  m_uiCurves = m_pTransport->AddIconTextButton(Icon::Curve, "Curves", "Show the curves of the selected rows in their lanes, or of every row when none is selected. [C]", true);
+  m_uiIsolate = m_pTransport->AddIconTextButton(Icon::Filter, "Isolate", "Show only the selected rows, with their parents and children. [Shift]+I", true);
   m_pTransport->AddSeparator();
 
   m_uiToStart = m_pTransport->AddIconButton(Icon::ToStart, "Jump to start");
@@ -234,6 +281,26 @@ void plSequencerPanel::OnTransport(plUInt32 uiControl, plInt32 iValue)
   }
   else if (uiControl == m_uiValidate)
     ShowValidation();
+  else if (uiControl == m_uiCurves)
+  {
+    plDynamicArray<plUInt32> rows;
+    m_pTrackView->GetSelectedRows(rows);
+    if (rows.IsEmpty())
+      m_pTrackView->SetAllCurvesShown(!m_pTrackView->IsAnyCurveShown());
+    else
+      m_pTrackView->ToggleCurvesOfSelectedRows();
+
+    m_pTransport->SetChecked(m_uiCurves, m_pTrackView->IsAnyCurveShown());
+  }
+  else if (uiControl == m_uiIsolate)
+  {
+    if (m_pTrackView->IsIsolating())
+      m_pTrackView->ShowAllRows();
+    else
+      m_pTrackView->IsolateSelectedRows();
+
+    UpdateIsolationState(); // nothing selected isolates nothing, so the button springs back
+  }
   else if (uiControl == m_uiToStart)
     m_pDocument->SetScrubberPosition(m_pDocument->GetRangeStartTick());
   else if (uiControl == m_uiPrevFrame)
@@ -303,7 +370,7 @@ void plSequencerPanel::CreateStatusRow()
   m_pStatus = static_cast<plEditorUiControlStrip*>(AddChild(plUniquePtr<plEditorUiContent>(PL_DEFAULT_NEW(plEditorUiControlStrip))));
 
   m_uiSelection = m_pStatus->AddLabel("0 keys selected", 160.0f);
-  m_pStatus->AddHint("Ruler: drag scrubs, wheel zooms, right-drag pans \xC2\xB7 double-click adds \xC2\xB7 [Del] \xC2\xB7 [Ctrl]+C / V / D \xC2\xB7 [S] splits a clip \xC2\xB7 [M] mutes \xC2\xB7 [I] / [O] range \xC2\xB7 [PgUp] / [PgDn] previous / next key");
+  m_pStatus->AddHint("Ruler: drag scrubs, wheel zooms, right-drag pans \xC2\xB7 double-click adds \xC2\xB7 [Del] \xC2\xB7 [Ctrl]+C / V / D \xC2\xB7 [S] splits a clip \xC2\xB7 [M] mutes \xC2\xB7 [I] / [O] range \xC2\xB7 [PgUp] / [PgDn] previous / next key \xC2\xB7 [C] curves \xC2\xB7 [Shift]+S solo \xC2\xB7 [Shift]+I isolate \xC2\xB7 [Ctrl] / [Shift]-click heads to pick rows");
 
   m_pTimeline->m_Events.AddEventHandler(plMakeDelegate(&plSequencerPanel::OnTrackViewEvent, this));
 }
@@ -605,12 +672,10 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
     item.m_bChecked = bOn;
   };
 
-  // The row's own flags. A track under a muted binding shows as muted without being muted itself, and a vector
-  // group has the flag when all of its axes do.
-  const bool bIsGroup = !row.m_AxisTracks.IsEmpty();
-  const bool bFlagMuted = bIsGroup ? node.m_bMuted : m_pDocument->GetRowFlag(row.m_ObjectGuid, "Muted");
-  const bool bFlagSolo = m_pDocument->GetRowFlag(row.m_ObjectGuid, "Solo");
-  const bool bFlagLocked = bIsGroup ? node.m_bLocked : m_pDocument->GetRowFlag(row.m_ObjectGuid, "Locked");
+  // The row's own flags: a vector group has one when all of its axes do, a folder when all of its bindings do.
+  const bool bFlagMuted = m_pTrackView->GetRowFlag(row, "Muted");
+  const bool bFlagSolo = m_pTrackView->GetRowFlag(row, "Solo");
+  const bool bFlagLocked = m_pTrackView->GetRowFlag(row, "Locked");
   const plString sFolderName = row.IsFolder() ? node.m_sDisplay : plString();
 
   if (row.IsCameraCutLane())
@@ -722,9 +787,35 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
 
     // a vector group's flags stand for all of its axes
     addToggle("Mute", MenuId::ToggleMute, bFlagMuted, Icon::Hidden);
+    addToggle("Solo", MenuId::ToggleSolo, bFlagSolo, Icon::Follow);
     addToggle("Lock", MenuId::ToggleLock, bFlagLocked, Icon::Locked);
     menu.AddSeparator();
     addDanger("Remove Track", MenuId::RemoveRow);
+  }
+
+  // Lanes and folders solo too: what plays is what is soloed, at any level. The binding and track menus have it above.
+  if (row.IsClipLane() || row.IsEventLane() || row.IsFolder())
+  {
+    menu.AddSeparator();
+    addToggle("Solo", MenuId::ToggleSolo, bFlagSolo, Icon::Follow);
+    if (row.IsFolder())
+    {
+      addToggle("Mute", MenuId::ToggleMute, bFlagMuted, Icon::Hidden);
+      addToggle("Lock", MenuId::ToggleLock, bFlagLocked, Icon::Locked);
+    }
+  }
+
+  // how the rows show, which is the view's and never the sequence's
+  if (!row.IsCameraCutLane())
+  {
+    menu.AddSeparator();
+    if (m_pTrackView->CanShowCurve(row))
+      addToggle("Show Curve", MenuId::ToggleCurve, m_pTrackView->IsCurveShown(row), Icon::Curve);
+
+    if (m_pTrackView->IsIsolating())
+      menu.AddAction("Show All Rows", MenuId::ShowAllRows).m_sIcon = IconPath(Icon::Visible);
+    else
+      menu.AddAction("Isolate", MenuId::IsolateRows).m_sIcon = IconPath(Icon::Filter);
   }
 
   if (menu.m_Items.IsEmpty())
@@ -737,15 +828,17 @@ void plSequencerPanel::ShowRowMenu(const plVec2& vPosition)
       const char* szFlag = uiId == MenuId::ToggleMute ? "Muted" : uiId == MenuId::ToggleLock ? "Locked" : "Solo";
       const bool bValue = !(uiId == MenuId::ToggleMute ? bFlagMuted : uiId == MenuId::ToggleLock ? bFlagLocked : bFlagSolo);
 
-      // a vector group sets every axis in one undo step
-      plCommandHistory* pHistory = m_pDocument->GetCommandHistory();
-      pHistory->StartTransaction(szFlag);
-      if (row.m_AxisTracks.IsEmpty())
-        m_pDocument->SetRowFlag(row.m_ObjectGuid, szFlag, bValue);
-      for (const plUuid& axisGuid : row.m_AxisTracks)
-        m_pDocument->SetRowFlag(axisGuid, szFlag, bValue);
-      pHistory->FinishTransaction();
+      // every selected row in one undo step; the menu's row is always among them
+      plDynamicArray<plUInt32> rows;
+      m_pTrackView->GetSelectedRows(rows);
+      m_pTrackView->SetRowsFlag(rows, szFlag, bValue);
     }
+    else if (uiId == MenuId::ToggleCurve)
+      m_pTrackView->ToggleCurvesOfSelectedRows();
+    else if (uiId == MenuId::IsolateRows)
+      m_pTrackView->IsolateSelectedRows();
+    else if (uiId == MenuId::ShowAllRows)
+      m_pTrackView->ShowAllRows();
     else if (uiId == MenuId::MoveToFolder)
       SetBindingFolderByPrompt(row.m_ObjectGuid);
     else if (uiId == MenuId::LeaveFolder)

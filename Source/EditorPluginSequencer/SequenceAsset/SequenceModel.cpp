@@ -279,10 +279,51 @@ void plSequenceModel::DocumentPropertyEventHandler(const plDocumentObjectPropert
     return;
   }
 
+  // a soloed lane of the sequence itself lives on the sequence's own object
+  if (pType == plGetStaticRTTI<plSequenceData>() && e.m_sProperty == "SoloLanes")
+  {
+    RebuildModel();
+    return;
+  }
+
   if (pType != plGetStaticRTTI<plSequenceBinding>() && pType != plGetStaticRTTI<plSequenceTrack>())
     return;
 
   RebuildModel();
+}
+
+void plSequenceModel::UpdateSoloState()
+{
+  bool bAnySolo = false;
+  for (const Node& node : m_Nodes)
+    bAnySolo = bAnySolo || node.m_bSolo;
+
+  if (!bAnySolo)
+    return;
+
+  // A row plays while it, a parent or a child is soloed. The camera cuts always play.
+  plDynamicArray<bool> soloInside;
+  soloInside.SetCount(m_Nodes.GetCount());
+  for (plInt32 i = (plInt32)m_Nodes.GetCount() - 1; i >= 0; --i)
+  {
+    // children are always added after their parent, so walking backwards sees every child first
+    soloInside[i] = soloInside[i] || m_Nodes[i].m_bSolo;
+    if (m_Nodes[i].m_iParent >= 0 && soloInside[i])
+      soloInside[m_Nodes[i].m_iParent] = true;
+  }
+
+  for (plUInt32 i = 0; i < m_Nodes.GetCount(); ++i)
+  {
+    Node& node = m_Nodes[i];
+    if (node.m_Kind == RowKind::CameraCutLane)
+      continue;
+
+    bool bSoloAbove = false;
+    for (plInt32 p = node.m_iParent; p >= 0 && !bSoloAbove; p = m_Nodes[p].m_iParent)
+      bSoloAbove = m_Nodes[p].m_bSolo;
+
+    node.m_bSilencedBySolo = !soloInside[i] && !bSoloAbove;
+  }
 }
 
 plInt32 plSequenceModel::AddNode(plInt32 iParent, RowKind kind)
@@ -328,6 +369,18 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
   constexpr plInt32 KindCount = plSequenceClipKind::Count;
   bool bLaneWanted[KindCount] = {};
   bool bEventLaneWanted = false;
+  bool bLaneSolo[KindCount] = {};
+  bool bEventLaneSolo = false;
+
+  const plInt32 iSoloCount = pOwnerObj->GetTypeAccessor().GetCount("SoloLanes");
+  for (plInt32 l = 0; l < iSoloCount; ++l)
+  {
+    const plInt64 iKind = pOwnerObj->GetTypeAccessor().GetValue("SoloLanes", l).ConvertTo<plInt64>();
+    if (iKind >= 0 && iKind < KindCount)
+      bLaneSolo[iKind] = true;
+    else if (iKind == plSequenceEventLaneMarker)
+      bEventLaneSolo = true;
+  }
 
   const plInt32 iLaneCount = pOwnerObj->GetTypeAccessor().GetCount("ClipLanes");
   for (plInt32 l = 0; l < iLaneCount; ++l)
@@ -378,6 +431,8 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
     laneNode.m_Color = ColorForType(&type);
     laneNode.m_sIconPath = IconForType(&type);
     laneNode.m_sSubText = CountLabel(iClipsPerKind[k], "empty", kind == plSequenceClipKind::DialogueLine ? "lines" : kind == plSequenceClipKind::SubSequence ? "shots" : kind == plSequenceClipKind::Activation ? "spans" : "clips");
+    laneNode.m_bSolo = bLaneSolo[k];
+    laneNode.m_sSubText = WithFlagTags(laneNode.m_sSubText, false, bLaneSolo[k], false);
 
     if (iParentNode >= 0)
     {
@@ -402,9 +457,10 @@ void plSequenceModel::AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt3
       eventNode.m_sDisplay = NameForType(pType);
       eventNode.m_Color = ColorForType(pType);
       eventNode.m_sIconPath = IconForType(pType);
-      eventNode.m_sSubText = CountLabel(iEventCount, "sent to this object", "events");
+      eventNode.m_sSubText = WithFlagTags(CountLabel(iEventCount, "sent to this object", "events"), false, bEventLaneSolo, false);
       eventNode.m_bMuted = m_Nodes[iParentNode].m_bMuted;
       eventNode.m_bLocked = m_Nodes[iParentNode].m_bLocked;
+      eventNode.m_bSolo = bEventLaneSolo;
     }
   }
 }
@@ -444,7 +500,8 @@ void plSequenceModel::RebuildModel()
     eventNode.m_sIconPath = IconForType(pType);
 
     const plInt32 iEventCount = pEventTrackObj->GetTypeAccessor().GetCount("ControlPoints");
-    eventNode.m_sSubText = CountLabel(iEventCount, "no events", "events");
+    eventNode.m_bSolo = m_pDocument->IsLaneSoloed(pPropObj->GetGuid(), plSequenceEventLaneMarker);
+    eventNode.m_sSubText = WithFlagTags(CountLabel(iEventCount, "no events", "events"), false, eventNode.m_bSolo, false);
   }
 
   // Clip lanes attached to nothing in the scene - dialogue, shots, music - sit at the top next to the
@@ -468,6 +525,7 @@ void plSequenceModel::RebuildModel()
     const plString sName = pTrackObj->GetTypeAccessor().GetValue("GlobalName").ConvertTo<plString>();
     const bool bMuted = pTrackObj->GetTypeAccessor().GetValue("Muted").ConvertTo<bool>();
     const bool bLocked = pTrackObj->GetTypeAccessor().GetValue("Locked").ConvertTo<bool>();
+    const bool bSolo = pTrackObj->GetTypeAccessor().GetValue("Solo").ConvertTo<bool>();
 
     const plSequenceTrackLane lane = iKind == plSequenceGlobalTrackKind::TimeDilation      ? plSequenceTrackLane::TimeDilation
                                      : iKind == plSequenceGlobalTrackKind::ConsoleVariable ? plSequenceTrackLane::ConsoleVariable
@@ -482,6 +540,7 @@ void plSequenceModel::RebuildModel()
     trackNode.m_bGlobalTrack = true;
     trackNode.m_bMuted = bMuted;
     trackNode.m_bLocked = bLocked;
+    trackNode.m_bSolo = bSolo;
 
     plString sWhat;
     if (iKind == plSequenceGlobalTrackKind::ConsoleVariable)
@@ -491,7 +550,7 @@ void plSequenceModel::RebuildModel()
     else
       sWhat = "0 clear, 1 covered";
 
-    trackNode.m_sSubText = WithFlagTags(sWhat, bMuted, false, bLocked);
+    trackNode.m_sSubText = WithFlagTags(sWhat, bMuted, bSolo, bLocked);
   }
 
   // Walk the document objects (not the native mirror) so nodes carry command-addressable guids.
@@ -646,17 +705,20 @@ void plSequenceModel::RebuildModel()
 
       const bool bTrackMuted = pTrackObj->GetTypeAccessor().GetValue("Muted").ConvertTo<bool>();
       const bool bTrackLocked = pTrackObj->GetTypeAccessor().GetValue("Locked").ConvertTo<bool>();
+      const bool bTrackSolo = pTrackObj->GetTypeAccessor().GetValue("Solo").ConvertTo<bool>();
       trackNode.m_bMuted = bTrackMuted || bBindingMuted;
       trackNode.m_bLocked = bTrackLocked || bBindingLocked;
-      trackNode.m_sSubText = WithFlagTags(trackNode.m_sSubText, bTrackMuted, false, bTrackLocked);
+      trackNode.m_bSolo = bTrackSolo;
+      trackNode.m_sSubText = WithFlagTags(trackNode.m_sSubText, bTrackMuted, bTrackSolo, bTrackLocked);
 
-      // a vector group is muted or locked as far as all of its axes are
+      // a vector group is muted, locked or soloed as far as all of its axes are
       if (iAxis >= 0)
       {
         Node& group = m_Nodes[iParentNode];
         const bool bFirstAxis = group.m_AxisTracks.GetCount() == 1;
         group.m_bMuted = bFirstAxis ? trackNode.m_bMuted : (group.m_bMuted && trackNode.m_bMuted);
         group.m_bLocked = bFirstAxis ? trackNode.m_bLocked : (group.m_bLocked && trackNode.m_bLocked);
+        group.m_bSolo = bFirstAxis ? bTrackSolo : (group.m_bSolo && bTrackSolo);
       }
     }
 
@@ -678,6 +740,17 @@ void plSequenceModel::RebuildModel()
 
     AddClipLaneNodes(pBindingObj, iBindingNode, "");
   }
+
+  // a folder is soloed when every binding in it is
+  for (auto it : folders)
+  {
+    Node& folder = m_Nodes[it.Value()];
+    folder.m_bSolo = !folder.m_Children.IsEmpty();
+    for (plInt32 iChild : folder.m_Children)
+      folder.m_bSolo = folder.m_bSolo && m_Nodes[iChild].m_bSolo;
+  }
+
+  UpdateSoloState();
 
   for (plInt32 iRoot : m_RootNodes)
   {

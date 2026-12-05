@@ -71,8 +71,9 @@ public:
     // carries the flag too.
     bool m_bMuted = false;
     bool m_bLocked = false;
-    bool m_bSolo = false;
-    bool m_bGlobalTrack = false; ///< Track only: a sequence-level track (fade, time dilation, console variable)
+    bool m_bSolo = false;           ///< the row itself is soloed; a folder or vector group when all it holds is
+    bool m_bSilencedBySolo = false; ///< something else is soloed and neither this row, a parent nor a child is
+    bool m_bGlobalTrack = false;    ///< Track only: a sequence-level track (fade, time dilation, console variable)
   };
 
   /// \brief The flattened visible row list, which is the row space the timeline canvas paints in.
@@ -111,6 +112,9 @@ private:
   /// Adds one lane row per clip kind the owner has. The owner is a binding, or the sequence itself
   /// for clips attached to nothing in the scene - both expose the same Clips / ClipLanes arrays.
   void AddClipLaneNodes(const plDocumentObject* pOwnerObj, plInt32 iParentNode, const char* szDisplayPrefix);
+
+  /// Sets m_bSilencedBySolo on every node once the tree is built.
+  void UpdateSoloState();
 
   /// Appends the node and its descendants to the flat row list, depth first.
   void FlattenNode(plInt32 iNode, plUInt8 uiDepth);

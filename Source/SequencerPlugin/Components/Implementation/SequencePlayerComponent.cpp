@@ -13,6 +13,7 @@
 #include <RendererCore/RenderWorld/RenderWorld.h>
 #include <SequencerPlugin/Components/SequencePlayerComponent.h>
 #include <SequencerPlugin/Playback/SequenceClipEval.h>
+#include <SequencerPlugin/Playback/SequenceTransitionCompositor.h>
 
 // clang-format off
 PL_IMPLEMENT_MESSAGE_TYPE(plMsgSequenceFinished);
@@ -740,6 +741,8 @@ void plSequencePlayerComponent::ResolveCameraCuts()
         binding.m_hCamera = pCamera->GetHandle();
         binding.m_uiStartTick = cutDesc.m_uiStartTick;
         binding.m_uiBlendInTicks = cutDesc.m_uiBlendInTicks;
+        binding.m_uiDescIndex = static_cast<plUInt32>(&cutDesc - m_pPlayingDesc->m_CameraCuts.GetData());
+        binding.m_Transition = cutDesc.m_Transition;
         bFound = true;
         break;
       }
@@ -922,6 +925,7 @@ void plSequencePlayerComponent::Evaluate()
   ApplyCameraCut(m_PlaybackTime);
   DriveShots(m_PlaybackTime);
   UpdateGameplayBlendOut(ToTicks(m_PlaybackTime));
+  ApplyTransitions(uiTick);
 }
 
 void plSequencePlayerComponent::FireEvents(plTime startTime, plTime endTime, bool bContinuous)
@@ -1264,6 +1268,8 @@ void plSequencePlayerComponent::UpdateActivation(plUInt64 uiTick)
 
 void plSequencePlayerComponent::ApplyGlobalTracks(plTime lookupTime)
 {
+  m_fTrackFade = 0.0f;
+
   if (m_pPlayingDesc == nullptr || m_pPlayingDesc->m_GlobalTracks.IsEmpty())
     return;
 
@@ -1338,15 +1344,67 @@ void plSequencePlayerComponent::ApplyGlobalTracks(plTime lookupTime)
     }
   }
 
-  if (bHasFade && (fFade != m_fFadeAmount || fadeColor != m_FadeColor))
+  // the cover itself is updated with the transitions, since a dip covers the view too
+  if (bHasFade)
   {
-    m_fFadeAmount = fFade;
-    m_FadeColor = fadeColor;
+    m_fTrackFade = fFade;
+    m_TrackFadeColor = fadeColor;
+  }
+}
 
-    plMsgSequenceFade msg;
-    msg.m_Color = m_FadeColor;
-    msg.m_fAmount = m_fFadeAmount;
-    m_FadeMsgSender.SendEventMessage(msg, this, GetOwner());
+void plSequencePlayerComponent::UpdateFadeCover(float fDip, const plColor& dipColor)
+{
+  const bool bDip = fDip > m_fTrackFade;
+  const float fAmount = bDip ? fDip : m_fTrackFade;
+  const plColor color = bDip ? dipColor : (m_fTrackFade > 0.0f ? m_TrackFadeColor : m_FadeColor);
+
+  if (fAmount == m_fFadeAmount && color == m_FadeColor)
+    return;
+
+  m_fFadeAmount = fAmount;
+  m_FadeColor = color;
+
+  plMsgSequenceFade msg;
+  msg.m_Color = m_FadeColor;
+  msg.m_fAmount = m_fFadeAmount;
+  m_FadeMsgSender.SendEventMessage(msg, this, GetOwner());
+}
+
+const plCameraComponent* plSequencePlayerComponent::FindCutCamera(plInt32 iDescIndex) const
+{
+  if (iDescIndex < 0)
+    return nullptr;
+
+  for (const CameraCutBinding& cut : m_CameraCuts)
+  {
+    const plCameraComponent* pCamera = nullptr;
+    if (cut.m_uiDescIndex == static_cast<plUInt32>(iDescIndex) && GetWorld()->TryGetComponent(cut.m_hCamera, pCamera))
+      return pCamera;
+  }
+
+  return nullptr;
+}
+
+void plSequencePlayerComponent::ApplyTransitions(plUInt64 uiTick)
+{
+  // While a shot holds the view, its own transitions are the ones on screen.
+  plSequenceTransitionState state;
+  if (m_pPlayingDesc != nullptr && !m_CameraCuts.IsEmpty() && !IsShotHoldingView())
+    plSequenceTransitionEval::Evaluate(m_pPlayingDesc->m_CameraCuts, uiTick, state);
+
+  UpdateFadeCover(state.m_fDip, state.m_DipColor);
+
+  const plCameraComponent* pOutgoing = FindCutCamera(state.m_iOutgoingCut);
+  if (state.HasPicture() && pOutgoing != nullptr)
+  {
+    if (m_pTransitionCompositor == nullptr)
+      m_pTransitionCompositor = PL_DEFAULT_NEW(plSequenceTransitionCompositor);
+
+    m_pTransitionCompositor->Show(GetWorld(), pOutgoing, FindCutCamera(state.m_iIncomingCut), state);
+  }
+  else if (m_pTransitionCompositor != nullptr)
+  {
+    m_pTransitionCompositor->Hide();
   }
 }
 
@@ -1400,6 +1458,8 @@ void plSequencePlayerComponent::RestoreWorldState()
         break;
     }
   }
+
+  m_fTrackFade = 0.0f;
 
   if (m_fFadeAmount != 0.0f)
   {
@@ -1596,7 +1656,7 @@ void plSequencePlayerComponent::ApplyCameraCut(plTime lookupTime)
 
   plGameObject* pIncoming = pCamera->GetOwner();
 
-  if (m_CameraCuts[iActive].m_uiBlendInTicks > 0 && iPrevious >= 0)
+  if (m_CameraCuts[iActive].m_Transition == plSequenceTransitionType::CameraBlend && m_CameraCuts[iActive].m_uiBlendInTicks > 0 && iPrevious >= 0)
   {
     plCameraComponent* pPrevCamera = nullptr;
 
@@ -1607,7 +1667,9 @@ void plSequencePlayerComponent::ApplyCameraCut(plTime lookupTime)
       m_BlendFromTransform = pPrevCamera->GetOwner()->GetGlobalTransform();
       m_uiBlendStartTick = m_CameraCuts[iActive].m_uiStartTick;
       m_uiBlendTicks = m_CameraCuts[iActive].m_uiBlendInTicks;
-      m_BlendCurve = plSequenceBlendCurve::EaseInOut;
+      m_BlendCurve = m_pPlayingDesc != nullptr && m_CameraCuts[iActive].m_uiDescIndex < m_pPlayingDesc->m_CameraCuts.GetCount()
+                       ? m_pPlayingDesc->m_CameraCuts[m_CameraCuts[iActive].m_uiDescIndex].m_TransitionEase
+                       : plEnum<plSequenceBlendCurve>(plSequenceBlendCurve::EaseInOut);
       m_bBlendActive = true;
     }
   }
@@ -1740,6 +1802,9 @@ void plSequencePlayerComponent::RestoreCameras()
   // before the hints, so a camera stopped mid-blend goes back to its authored pose
   EndCameraBlend();
   EndGameplayBlendOut();
+
+  if (m_pTransitionCompositor != nullptr)
+    m_pTransitionCompositor->Hide();
 
   for (auto it = m_RestoreCameraHints.GetIterator(); it.IsValid(); ++it)
   {

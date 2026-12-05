@@ -113,6 +113,47 @@ struct PL_SEQUENCER_DLL plSequenceBlendCurve
 
 PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceBlendCurve);
 
+/// \brief How a camera cut takes over from the shot before it.
+struct PL_SEQUENCER_DLL plSequenceTransitionType
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Cut,         ///< the picture changes at once
+    CameraBlend, ///< the incoming camera moves from the outgoing camera's pose to its own
+    Dissolve,    ///< the outgoing picture fades into the incoming one
+    DipToColor,  ///< the outgoing picture fades to a colour, then the incoming one fades in; centred on the cut
+    Wipe,        ///< an edge sweeps across the screen, the incoming picture behind it
+    Push,        ///< the incoming picture slides in and pushes the outgoing one out
+
+    Default = Cut,
+  };
+
+  /// The transitions that mix the outgoing picture with the incoming one, which needs a second render.
+  static bool NeedsOutgoingPicture(Enum type) { return type == Dissolve || type == Wipe || type == Push; }
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceTransitionType);
+
+/// \brief Which way a wipe's edge or a push travels across the screen.
+struct PL_SEQUENCER_DLL plSequenceTransitionDirection
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Left,  ///< towards the left edge: the incoming picture enters from the right
+    Right, ///< towards the right edge
+    Up,    ///< towards the top edge
+    Down,  ///< towards the bottom edge
+
+    Default = Left,
+  };
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceTransitionDirection);
+
 /// \brief One compiled binding: a scene object (found by named-object search from the player's
 /// root) and the tracks and clips that drive it.
 struct PL_SEQUENCER_DLL plSequenceBindingDesc
@@ -167,9 +208,18 @@ struct PL_SEQUENCER_DLL plSequenceCameraCutDesc
   plString m_sCameraObjectPath; ///< Named-object search path of the camera object.
   plUInt64 m_uiStartTick = 0;
 
-  /// How long this cut eases in from the previous one. Zero is a hard cut, which is the default -
-  /// a blend is a deliberate choice, not something a cut should acquire by accident.
+  /// How long the transition into this cut takes. Zero is a hard cut, which is the default - a transition is a
+  /// deliberate choice, not something a cut should acquire by accident. A dip is centred on the start tick; every
+  /// other transition starts there.
   plUInt64 m_uiBlendInTicks = 0;
+
+  // Version 8 additions. Older resources load with a camera blend when the cut had a blend length, else a cut.
+
+  plEnum<plSequenceTransitionType> m_Transition;
+  plEnum<plSequenceBlendCurve> m_TransitionEase;
+  plEnum<plSequenceTransitionDirection> m_TransitionDirection;
+  plColor m_TransitionColor = plColor::Black; ///< the colour of a dip
+  float m_fTransitionSoftness = 0.1f;          ///< a wipe's soft edge, as a fraction of the screen
 };
 
 /// \brief The compiled, runtime-consumable form of a Sequence asset.

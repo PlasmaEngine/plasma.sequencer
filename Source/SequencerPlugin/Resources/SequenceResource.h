@@ -37,6 +37,7 @@ struct PL_SEQUENCER_DLL plSequenceClipKind
     AnimationClip, ///< plays a skeletal animation on the bound object
     SubSequence,   ///< plays another sequence asset, driven by this sequence's clock
     DialogueLine,  ///< a spoken line: optional voice trigger plus a subtitle
+    Activation,    ///< the bound object is active while the playhead is inside a clip of this kind, inactive otherwise
 
     Count,
     Default = AudioTrigger,
@@ -66,6 +67,10 @@ struct PL_SEQUENCER_DLL plSequenceClipDesc
   plString m_sSpeaker;             ///< dialogue: who speaks the line
   plString m_sText;                ///< dialogue: fallback text, shown when the text key has no translation
   plString m_sVoice;               ///< dialogue: audio trigger of the voice line, may be empty
+
+  // Version 7 additions.
+  bool m_bLoop = false;          ///< animation: the animation repeats under the clip instead of stopping on its last frame
+  bool m_bHoldLastFrame = false; ///< animation: after the clip ends its last pose stays until the next animation clip starts
 
   plUInt64 GetEndTick() const { return m_uiStartTick + m_uiDurationTicks; }
 };
@@ -108,6 +113,47 @@ struct PL_SEQUENCER_DLL plSequenceBlendCurve
 
 PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceBlendCurve);
 
+/// \brief How a camera cut takes over from the shot before it.
+struct PL_SEQUENCER_DLL plSequenceTransitionType
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Cut,         ///< the picture changes at once
+    CameraBlend, ///< the incoming camera moves from the outgoing camera's pose to its own
+    Dissolve,    ///< the outgoing picture fades into the incoming one
+    DipToColor,  ///< the outgoing picture fades to a colour, then the incoming one fades in; centred on the cut
+    Wipe,        ///< an edge sweeps across the screen, the incoming picture behind it
+    Push,        ///< the incoming picture slides in and pushes the outgoing one out
+
+    Default = Cut,
+  };
+
+  /// The transitions that mix the outgoing picture with the incoming one, which needs a second render.
+  static bool NeedsOutgoingPicture(Enum type) { return type == Dissolve || type == Wipe || type == Push; }
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceTransitionType);
+
+/// \brief Which way a wipe's edge or a push travels across the screen.
+struct PL_SEQUENCER_DLL plSequenceTransitionDirection
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Left,  ///< towards the left edge: the incoming picture enters from the right
+    Right, ///< towards the right edge
+    Up,    ///< towards the top edge
+    Down,  ///< towards the bottom edge
+
+    Default = Left,
+  };
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceTransitionDirection);
+
 /// \brief One compiled binding: a scene object (found by named-object search from the player's
 /// root) and the tracks and clips that drive it.
 struct PL_SEQUENCER_DLL plSequenceBindingDesc
@@ -120,6 +166,40 @@ struct PL_SEQUENCER_DLL plSequenceBindingDesc
 
   /// Events sent to the bound object itself, so the object's own script handles them. Sorted by tick.
   plDynamicArray<plSequenceEventDesc> m_Events;
+
+  // Version 7 additions.
+
+  /// Not empty for a spawnable binding: the prefab the player creates when the sequence starts and removes when it
+  /// stops. The created object takes the first name of the search sequence, so the binding's tracks and clips find it.
+  plString m_sSpawnPrefab;
+  plVec3 m_vSpawnPosition = plVec3::MakeZero(); ///< local to the player's owner
+  plQuat m_qSpawnRotation = plQuat::MakeIdentity();
+};
+
+/// \brief What a sequence-level track drives. These tracks belong to no scene object.
+struct PL_SEQUENCER_DLL plSequenceGlobalTrackKind
+{
+  using StorageType = plUInt8;
+
+  enum Enum
+  {
+    Fade,            ///< screen fade: the curve is the amount (0 clear, 1 fully covered), in the track's colour
+    TimeDilation,    ///< world clock speed: 1 is normal, 0.5 half speed. The sequence itself keeps its own pace.
+    ConsoleVariable, ///< a numeric cvar, named by the track, set to the curve's value and restored when playback stops
+
+    Default = Fade,
+  };
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceGlobalTrackKind);
+
+/// \brief One compiled sequence-level track.
+struct PL_SEQUENCER_DLL plSequenceGlobalTrackDesc
+{
+  plEnum<plSequenceGlobalTrackKind> m_Kind;
+  plString m_sName; ///< console variable: the cvar's name
+  plCurve1D m_Curve;
+  plColor m_Color = plColor::Black; ///< fade: the colour faded to
 };
 
 /// \brief One camera cut: from this tick until the next cut (or the end), this camera is the view.
@@ -128,9 +208,18 @@ struct PL_SEQUENCER_DLL plSequenceCameraCutDesc
   plString m_sCameraObjectPath; ///< Named-object search path of the camera object.
   plUInt64 m_uiStartTick = 0;
 
-  /// How long this cut eases in from the previous one. Zero is a hard cut, which is the default -
-  /// a blend is a deliberate choice, not something a cut should acquire by accident.
+  /// How long the transition into this cut takes. Zero is a hard cut, which is the default - a transition is a
+  /// deliberate choice, not something a cut should acquire by accident. A dip is centred on the start tick; every
+  /// other transition starts there.
   plUInt64 m_uiBlendInTicks = 0;
+
+  // Version 8 additions. Older resources load with a camera blend when the cut had a blend length, else a cut.
+
+  plEnum<plSequenceTransitionType> m_Transition;
+  plEnum<plSequenceBlendCurve> m_TransitionEase;
+  plEnum<plSequenceTransitionDirection> m_TransitionDirection;
+  plColor m_TransitionColor = plColor::Black; ///< the colour of a dip
+  float m_fTransitionSoftness = 0.1f;          ///< a wipe's soft edge, as a fraction of the screen
 };
 
 /// \brief The compiled, runtime-consumable form of a Sequence asset.
@@ -157,6 +246,9 @@ struct PL_SEQUENCER_DLL plSequenceResourceDescriptor
   /// Blend from the last cut back to that camera's live pose, over the end of the sequence.
   plUInt64 m_uiGameplayBlendOutTicks = 0;
   plEnum<plSequenceBlendCurve> m_GameplayBlendCurve;
+
+  /// Fade, time dilation and console variable tracks. Version 7.
+  plDynamicArray<plSequenceGlobalTrackDesc> m_GlobalTracks;
 
   plTime GetDuration() const { return plTime::MakeFromSeconds((double)m_uiDurationTicks / (double)plSequenceTicksPerSecond); }
 

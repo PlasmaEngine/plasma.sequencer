@@ -11,6 +11,7 @@
 #include <Foundation/System/Process.h>
 #include <GuiFoundation/Dialogs/FileDialog.h>
 #include <GuiFoundation/UIServices/UIServices.h>
+#include <SequencerPlugin/Capture/SequenceRenderQueue.h>
 #include <SequencerPlugin/Capture/VideoEncoderFfmpeg.h>
 #include <Texture/Image/Image.h>
 #include <ToolsFoundation/Project/ToolsProject.h>
@@ -30,12 +31,20 @@ namespace
   const char* s_szQuality = "Render.Quality";
   const char* s_szKeepFrames = "Render.KeepFrames";
 
-  const char* s_szKeepFramesLabel = "Also keep the PNG frames";
+  const char* s_szFrames = "Render.Frames";
+  const char* s_szSamples = "Render.Samples";
+  const char* s_szWarmUp = "Render.WarmUp";
+  const char* s_szQueue = "Queue";
+
+  const char* s_szKeepFramesLabel = "Also keep the numbered frames";
   const char* s_szKeepFramesTip = "Frames are the master: a render that fails part-way still leaves everything up to that point.";
   const char* s_szQualityTip = "Quality rather than a bitrate: the number that means \"good\" differs per codec.";
+  const char* s_szFramesTip = "PNG is lossless at 8 bits. EXR is linear half float, the format to grade from; frames reach this dialog at 8 bits, so an EXR gains range only with several samples. JPG is small and lossy.";
+  const char* s_szSamplesTip = "Renders averaged into each frame, each posed a little later inside the frame: moving things blur and edges smooth out. Render time multiplies.";
+  const char* s_szWarmUpTip = "Frames simulated and thrown away before the first one, so particles and lighting have settled when the render starts.";
   const char* s_szNote = "The world is simulated one fixed step per frame while rendering, so particles, physics and animation are captured. "
-                         "Render from the start of the sequence: a sub-range begins with no simulation history behind it. "
-                         "Animation and sub-sequence clips are not dispatched yet.";
+                         "With a playback range set, only the range is rendered; it begins with no simulation history, which is what the warm-up is for. "
+                         "Shots, time dilation and console variable tracks play in the game but not in this render.";
 
   constexpr float s_fWidth = 520.0f;
   constexpr float s_fLabelWidth = 110.0f;
@@ -44,7 +53,7 @@ namespace
   constexpr float s_fGap = 10.0f; ///< between the form, the note and the process block
   constexpr float s_fBrowseWidth = 26.0f;
   constexpr float s_fNoteLineHeight = 16.0f;
-  constexpr plUInt32 s_uiSettingRows = 7; ///< the folder, five dropdowns and the PNG check box
+  constexpr plUInt32 s_uiSettingRows = 10; ///< the folder, eight dropdowns and the frames check box
 
   /// How long a frame request may stay unanswered before it is sent again (the filmstrip's request timeout).
   constexpr int s_iFrameTimeoutMs = 10000;
@@ -92,6 +101,44 @@ namespace
     {"Review \xE2\x80\x94 small enough to send", plVideoQuality::Review},
     {"Delivery \xE2\x80\x94 what a trailer ships at", plVideoQuality::Delivery},
     {"Master \xE2\x80\x94 near-transparent, large", plVideoQuality::Master},
+  };
+
+  struct FrameFormat
+  {
+    const char* m_szLabel;
+    plSequenceFrameFormat::Enum m_Format;
+  };
+
+  const FrameFormat s_FrameFormats[] = {
+    {"PNG \xE2\x80\x94 8 bit, lossless", plSequenceFrameFormat::Png},
+    {"EXR \xE2\x80\x94 linear half float", plSequenceFrameFormat::Exr},
+    {"JPG \xE2\x80\x94 small, lossy", plSequenceFrameFormat::Jpg},
+  };
+
+  struct Samples
+  {
+    const char* m_szLabel;
+    plUInt8 m_uiSamples;
+  };
+
+  const Samples s_Samples[] = {
+    {"1 \xE2\x80\x94 no motion blur", 1},
+    {"4", 4},
+    {"8", 8},
+    {"16 \xE2\x80\x94 slow", 16},
+  };
+
+  struct WarmUp
+  {
+    const char* m_szLabel;
+    plUInt16 m_uiFrames;
+  };
+
+  const WarmUp s_WarmUps[] = {
+    {"None", 0},
+    {"8 frames", 8},
+    {"30 frames", 30},
+    {"60 frames", 60},
   };
 
   /// While in scope, what the render logs also shows in the process block; the editor's log still gets every message.
@@ -144,14 +191,18 @@ plSequenceRenderEngineDlg::plSequenceRenderEngineDlg(plSequenceAssetDocument* pD
   if (!IsReady())
     return;
 
-  plEditorUiDialogButton buttons[2];
-  buttons[0].m_sId = s_szRender;
-  buttons[0].m_sLabel = "Render";
-  buttons[0].m_Role = plEditorUiDialogButton::Role::Accept;
-  buttons[0].m_sIconPath = plEditorUi::IconPath(plEditorUi::Icon::Record);
-  buttons[1].m_sId = s_szClose;
-  buttons[1].m_sLabel = "Close";
-  buttons[1].m_Role = plEditorUiDialogButton::Role::Reject;
+  plEditorUiDialogButton buttons[3];
+  buttons[0].m_sId = s_szQueue;
+  buttons[0].m_sLabel = "Add to Queue";
+  buttons[0].m_Role = plEditorUiDialogButton::Role::Action;
+  buttons[0].m_sToolTip = "Save these settings as a job in the project's render queue, which renders from the command line without the editor.";
+  buttons[1].m_sId = s_szRender;
+  buttons[1].m_sLabel = "Render";
+  buttons[1].m_Role = plEditorUiDialogButton::Role::Accept;
+  buttons[1].m_sIconPath = plEditorUi::IconPath(plEditorUi::Icon::Record);
+  buttons[2].m_sId = s_szClose;
+  buttons[2].m_sLabel = "Close";
+  buttons[2].m_Role = plEditorUiDialogButton::Role::Reject;
   GetHost().SetButtons(buttons);
 
   // no steps: the header shows "frame n / N" and the bar follows the frames
@@ -216,9 +267,9 @@ void plSequenceRenderEngineDlg::GatherCodecs()
     return;
 
   // which codecs exist depends on the backend, and for ffmpeg on the build the user has
-  const plVideoCodec::Enum codecs[] = {plVideoCodec::H264, plVideoCodec::H265, plVideoCodec::AV1, plVideoCodec::ProRes};
+  const plSequenceVideoCodec::Enum codecs[] = {plSequenceVideoCodec::H264, plSequenceVideoCodec::H265, plSequenceVideoCodec::AV1, plSequenceVideoCodec::ProRes};
 
-  for (plVideoCodec::Enum codec : codecs)
+  for (plSequenceVideoCodec::Enum codec : codecs)
   {
     if (!plVideoEncoderFactory::IsCodecAvailable(static_cast<plVideoEncoderKind::Enum>(iEncoder), codec))
       continue;
@@ -227,7 +278,7 @@ void plSequenceRenderEngineDlg::GatherCodecs()
     sLabel.Append(" (.", plVideoEncoderFactory::GetContainerExtension(codec), ")");
 
     // libaom is an order of magnitude slower than SVT-AV1, which is worth knowing before a render starts
-    if (codec == plVideoCodec::AV1 && iEncoder == static_cast<plInt32>(plVideoEncoderKind::FfmpegCli) &&
+    if (codec == plSequenceVideoCodec::AV1 && iEncoder == static_cast<plInt32>(plVideoEncoderKind::FfmpegCli) &&
         plVideoEncoderFfmpeg::ResolveEncoderName(codec) == plStringView("libaom-av1"))
     {
       sLabel.Append(" \xE2\x80\x94 libaom, very slow");
@@ -247,9 +298,9 @@ plInt32 plSequenceRenderEngineDlg::GetEncoderKind() const
   return m_Encoders[m_uiEncoder].m_iKind;
 }
 
-plVideoCodec::Enum plSequenceRenderEngineDlg::GetSelectedCodec() const
+plSequenceVideoCodec::Enum plSequenceRenderEngineDlg::GetSelectedCodec() const
 {
-  return m_Codecs.IsEmpty() ? plVideoCodec::H264 : m_Codecs[m_uiCodec].m_Codec;
+  return m_Codecs.IsEmpty() ? plSequenceVideoCodec::H264 : m_Codecs[m_uiCodec].m_Codec;
 }
 
 plStringView plSequenceRenderEngineDlg::GetCodecToolTip() const
@@ -357,6 +408,18 @@ void plSequenceRenderEngineDlg::BuildSettings(plUiElement* pBody, plEditorUiForm
   m_FrameRateRect = ref_form.Row("Frame rate");
   Dropdown(pBody, board, m_FrameRateRect, s_FrameRates[m_uiFrameRate].m_szLabel, s_szFrameRate, bIdle);
 
+  m_FramesRect = ref_form.Row("Frames");
+  Dropdown(pBody, board, m_FramesRect, s_FrameFormats[m_uiFrameFormat].m_szLabel, s_szFrames, bIdle);
+  SetToolTip(board, s_szFrames, s_szFramesTip);
+
+  m_SamplesRect = ref_form.Row("Samples");
+  Dropdown(pBody, board, m_SamplesRect, s_Samples[m_uiSamples].m_szLabel, s_szSamples, bIdle);
+  SetToolTip(board, s_szSamples, s_szSamplesTip);
+
+  m_WarmUpRect = ref_form.Row("Warm-up");
+  Dropdown(pBody, board, m_WarmUpRect, s_WarmUps[m_uiWarmUp].m_szLabel, s_szWarmUp, bIdle);
+  SetToolTip(board, s_szWarmUp, s_szWarmUpTip);
+
   m_VideoRect = ref_form.Row("Video");
   Dropdown(pBody, board, m_VideoRect, m_Encoders[m_uiEncoder].m_sLabel, s_szVideo, bIdle);
 
@@ -427,6 +490,21 @@ void plSequenceRenderEngineDlg::OnMenuPicked(Menu menu, plUInt32 uiPicked)
       if (uiPicked < PL_ARRAY_SIZE(s_Qualities))
         m_uiQuality = uiPicked;
       break;
+
+    case Menu::Frames:
+      if (uiPicked < PL_ARRAY_SIZE(s_FrameFormats))
+        m_uiFrameFormat = uiPicked;
+      break;
+
+    case Menu::Samples:
+      if (uiPicked < PL_ARRAY_SIZE(s_Samples))
+        m_uiSamples = uiPicked;
+      break;
+
+    case Menu::WarmUp:
+      if (uiPicked < PL_ARRAY_SIZE(s_WarmUps))
+        m_uiWarmUp = uiPicked;
+      break;
   }
 
   Rebuild();
@@ -456,7 +534,9 @@ void plSequenceRenderEngineDlg::OnUiEvent(const plMsgUiEvent& event)
 
   if (sId == s_szBrowse)
   {
-    Browse();
+    // the folder picker runs a modal loop of its own, which only draws outside this event's frame
+    m_Timers.Start(plTime::MakeZero(), [this]()
+      { Browse(); });
   }
   else if (sId == s_szKeepFrames)
   {
@@ -477,6 +557,18 @@ void plSequenceRenderEngineDlg::OnUiEvent(const plMsgUiEvent& event)
   else if (sId == s_szQuality)
   {
     ShowMenu(Menu::Quality, m_QualityRect, GetLabels(s_Qualities), m_uiQuality);
+  }
+  else if (sId == s_szFrames)
+  {
+    ShowMenu(Menu::Frames, m_FramesRect, GetLabels(s_FrameFormats), m_uiFrameFormat);
+  }
+  else if (sId == s_szSamples)
+  {
+    ShowMenu(Menu::Samples, m_SamplesRect, GetLabels(s_Samples), m_uiSamples);
+  }
+  else if (sId == s_szWarmUp)
+  {
+    ShowMenu(Menu::WarmUp, m_WarmUpRect, GetLabels(s_WarmUps), m_uiWarmUp);
   }
   else if (sId == s_szVideo)
   {
@@ -510,6 +602,14 @@ void plSequenceRenderEngineDlg::OnButton(plStringView sId)
     return;
   }
 
+  if (sId == s_szQueue)
+  {
+    if (!m_bRendering)
+      AddToQueue();
+
+    return;
+  }
+
   // Close, Escape and the frame's close button: a running render keeps the dialog open
   if (m_bRendering)
     return;
@@ -525,23 +625,8 @@ void plSequenceRenderEngineDlg::StartRender()
   if (m_bRendering || m_bFrameInFlight)
     return;
 
-  const Resolution& resolution = s_Resolutions[m_uiResolution];
-  const plInt32 iEncoder = GetEncoderKind();
-
   plSequenceCaptureDesc desc;
-  desc.m_sOutputFolder = ReadFolder();
-  desc.m_uiWidth = resolution.m_uiWidth;
-  desc.m_uiHeight = resolution.m_uiHeight;
-  desc.m_uiFramesPerSecond = s_FrameRates[m_uiFrameRate].m_uiFramesPerSecond;
-  desc.m_bWriteFrames = m_bKeepFrames || iEncoder < 0;
-  desc.m_bEncodeVideo = iEncoder >= 0;
-
-  if (iEncoder >= 0)
-  {
-    desc.m_EncoderKind = static_cast<plVideoEncoderKind::Enum>(iEncoder);
-    desc.m_Codec = GetSelectedCodec();
-    desc.m_Quality = s_Qualities[m_uiQuality].m_Quality;
-  }
+  FillCaptureDesc(desc);
 
   // every run starts with an empty log
   m_pProcess->ClearLog();
@@ -574,12 +659,103 @@ void plSequenceRenderEngineDlg::StartRender()
   // would interleave requests and each would get the other's frames.
   m_pDocument->SetThumbnailRenderingSuspended(true);
 
-  // The engine steps the world once per captured frame at exactly this rate, so particles, physics and animation are
-  // in the output rather than frozen.
-  SendRenderMode(true, desc.m_uiFramesPerSecond);
+  // The engine steps the world once per render at exactly this rate, so particles, physics and animation are in the
+  // output rather than frozen. Every sample of a frame is a render, so the step shrinks with the sample count and a
+  // frame still covers 1 / fps of world time.
+  SendRenderMode(true, desc.m_uiFramesPerSecond * plMath::Max<plUInt32>(1, desc.m_uiSamplesPerFrame));
 
   UpdateProgress();
   RequestNextFrame();
+}
+
+void plSequenceRenderEngineDlg::FillCaptureDesc(plSequenceCaptureDesc& out_desc) const
+{
+  const Resolution& resolution = s_Resolutions[m_uiResolution];
+  const plInt32 iEncoder = GetEncoderKind();
+
+  out_desc.m_sOutputFolder = ReadFolder();
+  out_desc.m_uiWidth = resolution.m_uiWidth;
+  out_desc.m_uiHeight = resolution.m_uiHeight;
+  out_desc.m_uiFramesPerSecond = s_FrameRates[m_uiFrameRate].m_uiFramesPerSecond;
+  out_desc.m_bWriteFrames = m_bKeepFrames || iEncoder < 0;
+  out_desc.m_bEncodeVideo = iEncoder >= 0;
+  out_desc.m_FrameFormat = s_FrameFormats[m_uiFrameFormat].m_Format;
+  out_desc.m_uiSamplesPerFrame = s_Samples[m_uiSamples].m_uiSamples;
+  out_desc.m_uiWarmUpFramesAtStart = s_WarmUps[m_uiWarmUp].m_uiFrames;
+
+  // the playback range, when one is set, is what gets rendered
+  if (m_pDocument->HasPlaybackRange())
+  {
+    out_desc.m_uiStartTick = m_pDocument->GetRangeStartTick();
+    out_desc.m_uiEndTick = m_pDocument->GetRangeEndTick();
+  }
+
+  if (iEncoder >= 0)
+  {
+    out_desc.m_EncoderKind = static_cast<plVideoEncoderKind::Enum>(iEncoder);
+    out_desc.m_Codec = GetSelectedCodec();
+    out_desc.m_Quality = s_Qualities[m_uiQuality].m_Quality;
+  }
+}
+
+void plSequenceRenderEngineDlg::AddToQueue()
+{
+  plSequenceRenderJob job;
+  FillCaptureDesc(job.m_Capture);
+
+  plStringBuilder sGuid;
+  plConversionUtils::ToString(m_pDocument->GetGuid(), sGuid);
+  job.m_sSequence = sGuid;
+  job.m_sName = plPathUtils::GetFileName(m_pDocument->GetDocumentPath());
+
+  // the scene the sequence is attached to is the one the command-line render loads
+  if (m_pDocument->GetContextDocumentGuid().IsValid())
+  {
+    plConversionUtils::ToString(m_pDocument->GetContextDocumentGuid(), sGuid);
+    job.m_sScene = sGuid;
+  }
+
+  plStringBuilder sProject = plToolsProject::GetSingleton()->GetProjectDirectory();
+  sProject.MakeCleanPath();
+
+  plStringBuilder sFile = sProject;
+  sFile.AppendPath("RenderQueue.plRenderQueue");
+
+  // a job of the same name is replaced, so queueing a sequence twice updates its settings
+  plSequenceRenderQueue queue;
+  if (plOSFile::ExistsFile(sFile))
+    queue.LoadFile(sFile).IgnoreResult();
+
+  bool bReplaced = false;
+  for (plSequenceRenderJob& existing : queue.m_Jobs)
+  {
+    if (existing.m_sName == job.m_sName)
+    {
+      existing = job;
+      bReplaced = true;
+      break;
+    }
+  }
+
+  if (!bReplaced)
+    queue.m_Jobs.PushBack(job);
+
+  if (queue.SaveFile(sFile).Failed())
+  {
+    m_pProcess->AppendLine(plStringBuilder("The render queue could not be written: ", sFile), plEditorUiProcessLineStyle::Error);
+    RequestRedraw();
+    return;
+  }
+
+  plStringBuilder sLine, sCommandLine;
+  sLine.SetFormat("{} '{}' in {} ({} {}).", bReplaced ? "Updated" : "Queued", job.m_sName, sFile, queue.m_Jobs.GetCount(), queue.m_Jobs.GetCount() == 1 ? "job" : "jobs");
+  m_pProcess->AppendLine(sLine, plEditorUiProcessLineStyle::Success);
+
+  plSequenceRenderQueue::MakeCommandLine(job, sProject, sCommandLine);
+  m_pProcess->AppendLine(sCommandLine, plEditorUiProcessLineStyle::Dim);
+  plLog::Info("Sequence render queue: {}", sCommandLine);
+
+  RequestRedraw();
 }
 
 void plSequenceRenderEngineDlg::SendRenderMode(bool bEnabled, plUInt32 uiFramesPerSecond)
@@ -868,7 +1044,8 @@ plString plSequenceRenderEngineDlg::WriteAndAttachAudio()
   sWav.MakeCleanPath();
 
   bool bHadClips = false;
-  if (plSequenceAudioMix::WriteMixToWav(m_pDocument, 0, m_pDocument->GetDurationTicks(), sWav, bHadClips).Failed())
+  // the same span the frames cover: the playback range when one is set, else the whole sequence
+  if (plSequenceAudioMix::WriteMixToWav(m_pDocument, m_pDocument->GetRangeStartTick(), m_pDocument->GetRangeEndTick(), sWav, bHadClips).Failed())
     return " Audio mix failed \xE2\x80\x94 see log.";
 
   if (!bHadClips)
@@ -883,7 +1060,7 @@ plString plSequenceRenderEngineDlg::WriteAndAttachAudio()
     return " Audio written to render.wav.";
 
   // whatever container the codec chose: .mov for ProRes, .mp4 otherwise
-  const plVideoCodec::Enum codec = GetSelectedCodec();
+  const plSequenceVideoCodec::Enum codec = GetSelectedCodec();
   const plStringView sExtension = plVideoEncoderFactory::GetContainerExtension(codec);
 
   plStringBuilder sVideo = m_sRenderFolder;
@@ -910,7 +1087,7 @@ plString plSequenceRenderEngineDlg::WriteAndAttachAudio()
   opt.AddArgument("-c:a");
 
   // a ProRes .mov is an intermediate headed for an NLE, so its audio stays uncompressed; a delivery mp4 gets AAC
-  opt.AddArgument(codec == plVideoCodec::ProRes ? "pcm_s16le" : "aac");
+  opt.AddArgument(codec == plSequenceVideoCodec::ProRes ? "pcm_s16le" : "aac");
 
   opt.AddArgument("-shortest");
   opt.AddArgument(sMuxed);

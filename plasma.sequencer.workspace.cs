@@ -10,5 +10,6 @@ public class PlasmaSequencerWorkspace : WorkspaceRules
         TargetNames.Add("SequencerPlugin");
         TargetNames.Add("EnginePluginSequencer");
         TargetNames.Add("EditorPluginSequencer");
+        TargetNames.Add("SequencerTest");
     }
 }

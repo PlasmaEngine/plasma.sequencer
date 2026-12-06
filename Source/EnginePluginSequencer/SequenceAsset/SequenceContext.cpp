@@ -11,6 +11,9 @@
 #include <RendererCore/Debug/DebugRenderer.h>
 #include <RendererCore/Pipeline/View.h>
 #include <RendererCore/RenderWorld/RenderWorld.h>
+#include <Core/ResourceManager/ResourceManager.h>
+#include <Foundation/Math/Rect.h>
+#include <SequencerPlugin/Playback/SequenceClipEval.h>
 
 // clang-format off
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceContext, 1, plRTTIDefaultAllocator<plSequenceContext>)
@@ -125,6 +128,86 @@ void plSequenceContext::HandleMessage(const plEditorEngineDocumentMsg* pMsg)
     if (pConfig->m_sWhatToDo == "SequenceSubtitlePreview")
     {
       m_sSubtitlePreview = pConfig->m_sValue;
+      return;
+    }
+
+    // "<object guid>;clip|weight|seconds|loop;...": the animation clips under the playhead, already resolved to
+    // weights and times by the editor. The guid alone hands the object back to its own animation.
+    if (pConfig->m_sWhatToDo == "SequenceAnimPreview")
+    {
+      PreviewAnimation(pConfig->m_sValue);
+      return;
+    }
+
+    // "<object guid>|1", "|0" or "|restore"
+    if (pConfig->m_sWhatToDo == "SequenceActivationPreview")
+    {
+      PreviewActivation(pConfig->m_sValue);
+      return;
+    }
+
+    // "amount|r|g|b", or empty for no fade. Drawn every frame until it changes.
+    if (pConfig->m_sWhatToDo == "SequenceFadePreview")
+    {
+      plHybridArray<plStringView, 4> parts;
+      plStringView(pConfig->m_sValue).Split(false, parts, "|");
+
+      m_fFadePreview = 0.0f;
+      if (parts.GetCount() == 4)
+      {
+        double v[4] = {};
+        bool bValid = true;
+        for (plUInt32 i = 0; i < 4; ++i)
+        {
+          plStringBuilder sPart = parts[i];
+          bValid &= plConversionUtils::StringToFloat(sPart, v[i]).Succeeded();
+        }
+
+        if (bValid)
+        {
+          m_fFadePreview = plMath::Clamp((float)v[0], 0.0f, 1.0f);
+          m_FadePreviewColor = plColor((float)v[1], (float)v[2], (float)v[3], 1.0f);
+        }
+      }
+
+      return;
+    }
+
+    // "<pilot 0|1>|<type>|<progress>|<direction>|<softness>|<outgoing camera guid>|<incoming camera guid>", or empty
+    // when no dissolve, wipe or push is running. Shown every frame until it changes.
+    if (pConfig->m_sWhatToDo == "SequenceTransitionPreview")
+    {
+      plHybridArray<plStringView, 8> parts;
+      plStringView(pConfig->m_sValue).Split(true, parts, "|");
+
+      m_TransitionPreview = plSequenceTransitionState();
+      m_TransitionOutgoing = plUuid();
+      m_TransitionIncoming = plUuid();
+
+      if (parts.GetCount() == 7)
+      {
+        double v[4] = {};
+        bool bValid = true;
+        for (plUInt32 i = 0; i < 4; ++i)
+        {
+          plStringBuilder sPart = parts[i + 1];
+          bValid &= plConversionUtils::StringToFloat(sPart, v[i]).Succeeded();
+        }
+
+        if (bValid)
+        {
+          m_bTransitionOverViewports = parts[0] == plStringView("1");
+          m_TransitionPreview.m_Type = static_cast<plSequenceTransitionType::Enum>(static_cast<plInt32>(v[0]));
+          m_TransitionPreview.m_fProgress = plMath::Clamp(static_cast<float>(v[1]), 0.0f, 1.0f);
+          m_TransitionPreview.m_Direction = static_cast<plSequenceTransitionDirection::Enum>(static_cast<plInt32>(v[2]));
+          m_TransitionPreview.m_fSoftness = static_cast<float>(v[3]);
+          m_TransitionPreview.m_iOutgoingCut = 0;
+          m_TransitionPreview.m_iIncomingCut = 1;
+          m_TransitionOutgoing = plConversionUtils::ConvertStringToUuid(parts[5]);
+          m_TransitionIncoming = plConversionUtils::ConvertStringToUuid(parts[6]);
+        }
+      }
+
       return;
     }
   }
@@ -277,6 +360,7 @@ void plSequenceContext::OnThumbnailViewContextRequested()
 void plSequenceContext::OnDestroyThumbnailViewContext()
 {
   m_bCaptureInProgress = false;
+  m_pThumbnailView = nullptr;
 
   plEngineProcessDocumentContext::OnDestroyThumbnailViewContext();
 }
@@ -313,7 +397,199 @@ void plSequenceContext::UpdateDocumentContext()
     }
   }
 
+  // The fade and dip cover, queued once per render frame for the same reason. Over the editor's viewports, and over
+  // the frames of a render to disk, but not over a cut thumbnail: one of a faded moment would be a blank tile.
+  if (m_fFadePreview > 0.0f && m_uiFadeFrame != plRenderWorld::GetFrameCounter())
+  {
+    m_uiFadeFrame = plRenderWorld::GetFrameCounter();
+
+    plColor color = m_FadePreviewColor;
+    color.a = m_fFadePreview;
+
+    plHybridArray<plViewHandle, 4> views;
+    GetPreviewTargetViews(true, views);
+    for (const plViewHandle& hView : views)
+      plDebugRenderer::Draw2DRectangle(plDebugRendererContext(hView), plRectFloat(0.0f, 0.0f, 16384.0f, 16384.0f), 0.0f, color);
+  }
+
+  UpdateTransitionPreview();
+
   plEngineProcessDocumentContext::UpdateDocumentContext();
+}
+
+void plSequenceContext::GetPreviewTargetViews(bool bViewports, plHybridArray<plViewHandle, 4>& out_views) const
+{
+  out_views.Clear();
+
+  if (bViewports)
+  {
+    for (const plEngineProcessViewContext* pEditorView : m_ViewContexts)
+    {
+      if (pEditorView != nullptr)
+        out_views.PushBack(pEditorView->GetViewHandle());
+    }
+  }
+
+  if (m_bRenderMode && m_pThumbnailView != nullptr)
+    out_views.PushBack(m_pThumbnailView->GetViewHandle());
+}
+
+void plSequenceContext::UpdateTransitionPreview()
+{
+  plWorld* pWorld = GetWorld();
+
+  // A free-flying editor camera must not get a cut's picture laid over it, so the viewports only show the
+  // transition while they look through the cut cameras.
+  plHybridArray<plViewHandle, 4> views;
+  GetPreviewTargetViews(m_bTransitionOverViewports, views);
+
+  if (pWorld == nullptr || !m_TransitionPreview.HasPicture() || views.IsEmpty())
+  {
+    if (m_pTransitionCompositor != nullptr)
+      m_pTransitionCompositor->Hide();
+    return;
+  }
+
+  auto findCamera = [&](const plUuid& objectGuid) -> const plCameraComponent*
+  {
+    plGameObject* pObject = nullptr;
+    const plCameraComponent* pCamera = nullptr;
+    if (objectGuid.IsValid() && pWorld->TryGetObject(GetContext().m_GameObjectMap.GetHandle(objectGuid), pObject))
+      pObject->TryGetComponentOfBaseType(pCamera);
+    return pCamera;
+  };
+
+  if (m_pTransitionCompositor == nullptr)
+    m_pTransitionCompositor = PL_DEFAULT_NEW(plSequenceTransitionCompositor);
+
+  PL_LOCK(pWorld->GetReadMarker());
+
+  m_pTransitionCompositor->SetTargetViews(views);
+  m_pTransitionCompositor->Show(pWorld, findCamera(m_TransitionOutgoing), findCamera(m_TransitionIncoming), m_TransitionPreview);
+}
+
+void plSequenceContext::PreviewAnimation(plStringView sValue)
+{
+  plWorld* pWorld = GetWorld();
+  if (pWorld == nullptr)
+    return;
+
+  plHybridArray<plStringView, 8> parts;
+  sValue.Split(false, parts, ";");
+  if (parts.IsEmpty())
+    return;
+
+  const plUuid guid = plConversionUtils::ConvertStringToUuid(parts[0]);
+
+  PL_LOCK(pWorld->GetWriteMarker());
+
+  plUInt32 uiPoser = plInvalidIndex;
+  for (plUInt32 i = 0; i < m_AnimPreviews.GetCount(); ++i)
+  {
+    if (m_AnimPreviews[i].m_Object == guid)
+    {
+      uiPoser = i;
+      break;
+    }
+  }
+
+  plGameObject* pObject = nullptr;
+  const bool bHasObject = pWorld->TryGetObject(GetContext().m_GameObjectMap.GetHandle(guid), pObject);
+
+  // no clip under the playhead any more, or the object is gone: its own animation components take over again
+  if (parts.GetCount() == 1 || !bHasObject)
+  {
+    if (uiPoser != plInvalidIndex)
+    {
+      m_AnimPreviews[uiPoser].m_pPoser->Release(pWorld);
+      m_AnimPreviews.RemoveAtAndSwap(uiPoser);
+    }
+
+    return;
+  }
+
+  plHybridArray<plSequenceAnimPoser::Input, 4> inputs;
+  for (plUInt32 p = 1; p < parts.GetCount(); ++p)
+  {
+    plHybridArray<plStringView, 4> fields;
+    parts[p].Split(true, fields, "|");
+    if (fields.GetCount() != 4 || fields[0].IsEmpty())
+      continue;
+
+    double fWeight = 0.0, fSeconds = 0.0;
+    plStringBuilder sField = fields[1];
+    if (plConversionUtils::StringToFloat(sField, fWeight).Failed())
+      continue;
+
+    sField = fields[2];
+    if (plConversionUtils::StringToFloat(sField, fSeconds).Failed())
+      continue;
+
+    const plAnimationClipResourceHandle hClip = plResourceManager::LoadResource<plAnimationClipResource>(fields[0]);
+    plResourceLock<plAnimationClipResource> pClip(hClip, plResourceAcquireMode::BlockTillLoaded_NeverFail);
+    if (pClip.GetAcquireResult() != plResourceAcquireResult::Final)
+      continue;
+
+    // only the two fields the position maths reads
+    plSequenceClipDesc desc;
+    desc.m_bLoop = fields[3] == plStringView("1");
+
+    plSequenceAnimPoser::Input& input = inputs.ExpandAndGetRef();
+    input.m_hClip = hClip;
+    input.m_fWeight = (float)fWeight;
+    input.m_fNormalizedPosition = plSequenceClipEval::NormalizedPosition(desc, fSeconds, pClip->GetDescriptor().GetDuration());
+  }
+
+  if (inputs.IsEmpty())
+    return;
+
+  if (uiPoser == plInvalidIndex)
+  {
+    uiPoser = m_AnimPreviews.GetCount();
+    AnimPreview& preview = m_AnimPreviews.ExpandAndGetRef();
+    preview.m_Object = guid;
+    preview.m_pPoser = PL_DEFAULT_NEW(plSequenceAnimPoser);
+  }
+
+  m_AnimPreviews[uiPoser].m_pPoser->Apply(pObject, inputs);
+}
+
+void plSequenceContext::PreviewActivation(plStringView sValue)
+{
+  plWorld* pWorld = GetWorld();
+  if (pWorld == nullptr)
+    return;
+
+  plHybridArray<plStringView, 2> parts;
+  sValue.Split(false, parts, "|");
+  if (parts.GetCount() != 2)
+    return;
+
+  const plUuid guid = plConversionUtils::ConvertStringToUuid(parts[0]);
+
+  PL_LOCK(pWorld->GetWriteMarker());
+
+  plGameObject* pObject = nullptr;
+  if (!pWorld->TryGetObject(GetContext().m_GameObjectMap.GetHandle(guid), pObject))
+  {
+    m_OriginalActive.Remove(guid);
+    return;
+  }
+
+  if (parts[1] == plStringView("restore"))
+  {
+    bool bOriginal = true;
+    if (m_OriginalActive.Remove(guid, &bOriginal))
+      pObject->SetActiveFlag(bOriginal);
+
+    return;
+  }
+
+  // what the scene had, kept so removing the activation track puts it back
+  if (!m_OriginalActive.Contains(guid))
+    m_OriginalActive.Insert(guid, pObject->GetActiveFlag());
+
+  pObject->SetActiveFlag(parts[1] == plStringView("1"));
 }
 
 plGameObject* plSequenceContext::ResolvePreviewAudioObject(plStringView sObjectGuid)
@@ -420,6 +696,8 @@ void plSequenceContext::DestroyViewContext(plEngineProcessViewContext* pContext)
 
 bool plSequenceContext::UpdateThumbnailViewContext(plEngineProcessViewContext* pThumbnailViewContext)
 {
+  m_pThumbnailView = pThumbnailViewContext;
+
   if (!m_bThumbnailCameraValid)
   {
     plLog::Warning("Sequence thumbnail: no camera transform was sent before the request.");

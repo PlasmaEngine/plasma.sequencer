@@ -8,6 +8,9 @@
 #include <EditorPluginSequencer/SequenceAsset/SequenceObjectAccessor.h>
 #include <EditorPluginSequencer/SequenceAsset/SequenceObjectManager.h>
 #include <Foundation/Reflection/ReflectionUtils.h>
+#include <Foundation/Serialization/AbstractObjectGraph.h>
+#include <Foundation/Serialization/GraphPatch.h>
+#include <SequencerPlugin/Playback/SequenceTransition.h>
 #include <ToolsFoundation/Command/TreeCommands.h>
 #include <ToolsFoundation/Object/ObjectCommandAccessor.h>
 
@@ -21,6 +24,13 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceTrack, 1, plRTTIDefaultAllocator<plSeq
     PL_ENUM_MEMBER_PROPERTY("Target", plPropertyAnimTarget, m_Target),
     PL_MEMBER_PROPERTY("FloatCurve", m_FloatCurve),
     PL_MEMBER_PROPERTY("Gradient", m_ColorGradient),
+    PL_MEMBER_PROPERTY("Muted", m_bMuted),
+    PL_MEMBER_PROPERTY("Locked", m_bLocked),
+    PL_MEMBER_PROPERTY("Solo", m_bSolo),
+    // sequence-level tracks only
+    PL_ENUM_MEMBER_PROPERTY("GlobalKind", plSequenceGlobalTrackKind, m_GlobalKind)->AddAttributes(new plHiddenAttribute()),
+    PL_MEMBER_PROPERTY("GlobalName", m_sGlobalName),
+    PL_MEMBER_PROPERTY("GlobalColor", m_GlobalColor)->AddAttributes(new plDefaultValueAttribute(plColor::Black)),
   }
   PL_END_PROPERTIES;
 }
@@ -39,6 +49,7 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceClip, 1, plRTTIDefaultAllocator<plSequ
     PL_MEMBER_PROPERTY("Speed", m_fSpeed)->AddAttributes(new plDefaultValueAttribute(1.0f)),
     PL_MEMBER_PROPERTY("BlendInTicks", m_uiBlendInTicks),
     PL_MEMBER_PROPERTY("BlendOutTicks", m_uiBlendOutTicks),
+    PL_MEMBER_PROPERTY("Muted", m_bMuted),
   }
   PL_END_PROPERTIES;
 }
@@ -64,9 +75,16 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceAnimationClip, 1, plRTTIDefaultAllocat
     // Same filter plSimpleAnimationComponent uses, since that is what ends up playing this.
     PL_ACCESSOR_PROPERTY("Clip", GetPayload, SetPayload)
       ->AddAttributes(new plAssetBrowserAttribute("CompatibleAsset_Keyframe_Animation"), new plGroupAttribute("Animation", 1.0f)),
+    // animation time = (time into the clip) x Speed + StartOffset
+    PL_ACCESSOR_PROPERTY("StartOffsetTicks", GetTrimStartTicks, SetTrimStartTicks),
+    PL_ACCESSOR_PROPERTY("Loop", GetLoop, SetLoop),
+    PL_ACCESSOR_PROPERTY("HoldLastFrame", GetHoldLastFrame, SetHoldLastFrame),
   }
   PL_END_PROPERTIES;
 }
+PL_END_DYNAMIC_REFLECTED_TYPE;
+
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceActivationClip, 1, plRTTIDefaultAllocator<plSequenceActivationClip>)
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceSubSequenceClip, 2, plRTTIDefaultAllocator<plSequenceSubSequenceClip>)
@@ -108,6 +126,8 @@ const plRTTI* plSequenceClipTypeForKind(plSequenceClipKind::Enum kind)
       return plGetStaticRTTI<plSequenceSubSequenceClip>();
     case plSequenceClipKind::DialogueLine:
       return plGetStaticRTTI<plSequenceDialogueClip>();
+    case plSequenceClipKind::Activation:
+      return plGetStaticRTTI<plSequenceActivationClip>();
     case plSequenceClipKind::AudioTrigger:
     default:
       return plGetStaticRTTI<plSequenceAudioClip>();
@@ -125,12 +145,20 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceBinding, 2, plRTTIDefaultAllocator<plS
     PL_ARRAY_MEMBER_PROPERTY("Clips", m_Clips)->AddFlags(plPropertyFlags::PointerOwner),
     PL_ARRAY_MEMBER_PROPERTY("ClipLanes", m_ClipLanes),
     PL_MEMBER_PROPERTY("EventTrack", m_EventTrack)->AddAttributes(new plHiddenAttribute()),
+    PL_ACCESSOR_PROPERTY("SpawnPrefab", GetSpawnPrefab, SetSpawnPrefab)->AddAttributes(new plAssetBrowserAttribute("CompatibleAsset_Prefab"), new plGroupAttribute("Spawnable")),
+    PL_MEMBER_PROPERTY("SpawnPosition", m_vSpawnPosition),
+    PL_MEMBER_PROPERTY("SpawnRotation", m_qSpawnRotation),
+    PL_MEMBER_PROPERTY("Muted", m_bMuted)->AddAttributes(new plGroupAttribute("Editing")),
+    PL_MEMBER_PROPERTY("Locked", m_bLocked),
+    PL_MEMBER_PROPERTY("Solo", m_bSolo),
+    PL_ARRAY_MEMBER_PROPERTY("SoloLanes", m_SoloLanes)->AddAttributes(new plHiddenAttribute()),
+    PL_MEMBER_PROPERTY("Folder", m_sFolder),
   }
   PL_END_PROPERTIES;
 }
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
-PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceCameraCut, 1, plRTTIDefaultAllocator<plSequenceCameraCut>)
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceCameraCut, 2, plRTTIDefaultAllocator<plSequenceCameraCut>)
 {
   PL_BEGIN_PROPERTIES
   {
@@ -138,10 +166,89 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceCameraCut, 1, plRTTIDefaultAllocator<p
     PL_MEMBER_PROPERTY("CameraPath", m_sCameraObjectPath),
     PL_MEMBER_PROPERTY("StartTick", m_uiStartTick),
     PL_MEMBER_PROPERTY("DurationTicks", m_uiDurationTicks)->AddAttributes(new plDefaultValueAttribute(9600)),
+    PL_ENUM_MEMBER_PROPERTY("Transition", plSequenceTransitionType, m_Transition),
+    PL_MEMBER_PROPERTY("TransitionTicks", m_uiTransitionTicks)->AddAttributes(new plDefaultValueAttribute(plVariant(static_cast<plUInt64>(plSequenceTicksPerSecond / 2)))),
+    PL_ENUM_MEMBER_PROPERTY("TransitionEase", plSequenceBlendCurve, m_TransitionEase),
+    PL_ENUM_MEMBER_PROPERTY("TransitionDirection", plSequenceTransitionDirection, m_TransitionDirection),
+    PL_MEMBER_PROPERTY("TransitionColor", m_TransitionColor)->AddAttributes(new plDefaultValueAttribute(plColor::Black)),
+    PL_MEMBER_PROPERTY("TransitionSoftness", m_fTransitionSoftness)->AddAttributes(new plDefaultValueAttribute(0.1f), new plClampValueAttribute(0.0f, 1.0f)),
   }
   PL_END_PROPERTIES;
 }
 PL_END_DYNAMIC_REFLECTED_TYPE;
+
+namespace
+{
+  /// \brief Version 3 of plSequenceData: camera cuts got explicit transitions.
+  ///
+  /// Up to 0.6.0 a shot running past the next cut's start was the blend between the two. That reading needs both
+  /// cuts, so it is done here on the whole sequence rather than per cut: every overlap becomes a camera blend of the
+  /// overlap's length, and the sequence looks and plays exactly as before.
+  class plSequenceDataPatch_2_3 : public plGraphPatch
+  {
+  public:
+    plSequenceDataPatch_2_3()
+      : plGraphPatch("plSequenceData", 3)
+    {
+    }
+
+    virtual void Patch(plGraphPatchContext& ref_context, plAbstractObjectGraph* pGraph, plAbstractObjectNode* pNode) const override
+    {
+      const plAbstractObjectNode::Property* pCuts = pNode->FindProperty("CameraCuts");
+      if (pCuts == nullptr || !pCuts->m_Value.IsA<plVariantArray>())
+        return;
+
+      struct Cut
+      {
+        plAbstractObjectNode* m_pNode = nullptr;
+        plUInt64 m_uiStart = 0;
+        plUInt64 m_uiDuration = 0;
+      };
+
+      plHybridArray<Cut, 16> cuts;
+      for (const plVariant& value : pCuts->m_Value.Get<plVariantArray>())
+      {
+        plAbstractObjectNode* pCutNode = value.IsA<plUuid>() ? pGraph->GetNode(value.Get<plUuid>()) : nullptr;
+        if (pCutNode == nullptr)
+          continue;
+
+        Cut& cut = cuts.ExpandAndGetRef();
+        cut.m_pNode = pCutNode;
+        cut.m_uiDuration = 9600;
+
+        if (const auto* pStart = pCutNode->FindProperty("StartTick"))
+          cut.m_uiStart = pStart->m_Value.ConvertTo<plUInt64>();
+        if (const auto* pDuration = pCutNode->FindProperty("DurationTicks"))
+          cut.m_uiDuration = pDuration->m_Value.ConvertTo<plUInt64>();
+      }
+
+      cuts.Sort([](const Cut& lhs, const Cut& rhs) -> bool
+        { return lhs.m_uiStart < rhs.m_uiStart; });
+
+      // Cuts saved before version 3 have no transition properties at all, so they are added rather than changed.
+      auto SetProperty = [](plAbstractObjectNode* pCutNode, plStringView sName, const plVariant& value)
+      {
+        if (pCutNode->FindProperty(sName) != nullptr)
+          pCutNode->ChangeProperty(sName, value);
+        else
+          pCutNode->AddProperty(sName, value);
+      };
+
+      for (plUInt32 c = 0; c < cuts.GetCount(); ++c)
+      {
+        plUInt64 uiOverlap = 0;
+        if (c > 0 && cuts[c - 1].m_uiStart + cuts[c - 1].m_uiDuration > cuts[c].m_uiStart)
+          uiOverlap = cuts[c - 1].m_uiStart + cuts[c - 1].m_uiDuration - cuts[c].m_uiStart;
+
+        SetProperty(cuts[c].m_pNode, "Transition", plString(uiOverlap > 0 ? "plSequenceTransitionType::CameraBlend" : "plSequenceTransitionType::Cut"));
+        if (uiOverlap > 0)
+          SetProperty(cuts[c].m_pNode, "TransitionTicks", uiOverlap);
+      }
+    }
+  };
+
+  plSequenceDataPatch_2_3 g_plSequenceDataPatch_2_3;
+} // namespace
 
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceMarker, 1, plRTTIDefaultAllocator<plSequenceMarker>)
 {
@@ -154,7 +261,7 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceMarker, 1, plRTTIDefaultAllocator<plSe
 }
 PL_END_DYNAMIC_REFLECTED_TYPE;
 
-PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceData, 2, plRTTIDefaultAllocator<plSequenceData>)
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceData, 3, plRTTIDefaultAllocator<plSequenceData>)
 {
   PL_BEGIN_PROPERTIES
   {
@@ -164,12 +271,16 @@ PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceData, 2, plRTTIDefaultAllocator<plSequ
     PL_ARRAY_MEMBER_PROPERTY("CameraCuts", m_CameraCuts)->AddFlags(plPropertyFlags::PointerOwner),
     PL_ARRAY_MEMBER_PROPERTY("Clips", m_Clips)->AddFlags(plPropertyFlags::PointerOwner),
     PL_ARRAY_MEMBER_PROPERTY("ClipLanes", m_ClipLanes),
+    PL_ARRAY_MEMBER_PROPERTY("SoloLanes", m_SoloLanes)->AddAttributes(new plHiddenAttribute()),
     PL_ARRAY_MEMBER_PROPERTY("Markers", m_Markers)->AddFlags(plPropertyFlags::PointerOwner),
     PL_MEMBER_PROPERTY("EventTrack", m_EventTrack),
     // the ends of the Camera Cuts lane: from the player's camera into the first cut, and back
     PL_MEMBER_PROPERTY("GameplayBlendInTicks", m_uiGameplayBlendInTicks)->AddAttributes(new plGroupAttribute("Gameplay Camera")),
     PL_MEMBER_PROPERTY("GameplayBlendOutTicks", m_uiGameplayBlendOutTicks),
     PL_ENUM_MEMBER_PROPERTY("GameplayBlendCurve", plSequenceBlendCurve, m_GameplayBlendCurve),
+    PL_ARRAY_MEMBER_PROPERTY("GlobalTracks", m_GlobalTracks)->AddFlags(plPropertyFlags::PointerOwner),
+    PL_MEMBER_PROPERTY("RangeStartTicks", m_uiRangeStartTicks)->AddAttributes(new plGroupAttribute("Playback Range")),
+    PL_MEMBER_PROPERTY("RangeEndTicks", m_uiRangeEndTicks),
   }
   PL_END_PROPERTIES;
 }
@@ -212,6 +323,11 @@ plSequenceData::~plSequenceData()
   for (plSequenceClip* pClip : m_Clips)
   {
     PL_DEFAULT_DELETE(pClip);
+  }
+
+  for (plSequenceTrack* pTrack : m_GlobalTracks)
+  {
+    PL_DEFAULT_DELETE(pTrack);
   }
 }
 
@@ -265,6 +381,10 @@ void plSequenceAssetDocument::GameObjectContextEventHandler(const plGameObjectCo
     case plGameObjectContextEvent::Type::ContextAboutToBeChanged:
       ClearMapping();
       static_cast<plSequenceObjectManager*>(GetObjectManager())->SetAllowStructureChangeOnTemporaries(true);
+
+      // the re-cloned scene starts without any posed or switched-off object, so everything is sent again
+      m_LastAnimPreview.Clear();
+      m_LastActivationPreview.Clear();
       break;
     case plGameObjectContextEvent::Type::ContextChanged:
     {
@@ -384,12 +504,21 @@ void plSequenceAssetDocument::TreePropertyEventHandler(const plDocumentObjectPro
 
   const plRTTI* pType = e.m_pObject->GetType();
 
+  // Soloing one row changes whether every other row plays.
+  if (e.m_sProperty == "Solo" || e.m_sProperty == "SoloLanes")
+  {
+    RebuildMapping();
+    ApplyAnimation();
+    return;
+  }
+
   if (pType == plGetStaticRTTI<plSequenceTrack>())
   {
     if (e.m_EventType == plDocumentObjectPropertyEvent::Type::PropertySet)
     {
       RemoveTrackMapping(e.m_pObject->GetGuid());
       AddTrackMapping(e.m_pObject->GetGuid());
+      SendClipStatePreview(); // a sequence-level track's colour or mute flag changes the fade
       return;
     }
   }
@@ -398,6 +527,7 @@ void plSequenceAssetDocument::TreePropertyEventHandler(const plDocumentObjectPro
     if (e.m_EventType == plDocumentObjectPropertyEvent::Type::PropertySet)
     {
       RebuildMapping();
+      SendClipStatePreview(); // mute and solo decide which clips are previewed
       return;
     }
   }
@@ -474,8 +604,9 @@ void plSequenceAssetDocument::SetPlayAnimation(bool bPlay)
   if (m_bPlayAnimation == bPlay)
     return;
 
-  if (m_uiScrubberTickPos >= GetDurationTicks())
-    m_uiScrubberTickPos = 0;
+  // at or past the end of what plays, playback starts over from its start
+  if (bPlay && m_uiScrubberTickPos >= GetRangeEndTick())
+    m_uiScrubberTickPos = GetRangeStartTick();
 
   m_bPlayAnimation = bPlay;
   m_LastFrameTime = plTime::Now();
@@ -516,16 +647,19 @@ void plSequenceAssetDocument::ExecuteAnimationPlaybackStep()
   m_LastFrameTime = now;
   plUInt64 uiNewPos = m_uiScrubberTickPos + uiAdvance;
 
-  const plUInt64 uiDuration = GetDurationTicks();
-  if (uiNewPos >= uiDuration)
+  // the playback range, or the whole sequence without one
+  const plUInt64 uiStart = GetRangeStartTick();
+  const plUInt64 uiEnd = GetRangeEndTick();
+
+  if (uiNewPos >= uiEnd)
   {
-    if (m_bRepeatAnimation && uiDuration > 0)
+    if (m_bRepeatAnimation && uiEnd > uiStart)
     {
-      uiNewPos %= uiDuration;
+      uiNewPos = uiStart + (uiNewPos - uiStart) % (uiEnd - uiStart);
     }
     else
     {
-      uiNewPos = uiDuration;
+      uiNewPos = uiEnd;
       SetPlayAnimation(false);
     }
   }
@@ -650,6 +784,18 @@ void plSequenceAssetDocument::AddTrackMapping(const plUuid& trackGuid)
   if (pBindingObj == nullptr || pBindingObj->GetType() != plGetStaticRTTI<plSequenceBinding>())
     return;
 
+  // A muted track drives nothing, and neither does a track of a muted binding, or one outside the soloed rows: its
+  // property keeps the value the scene gave it.
+  if (auto binding = m_Context.GetObjectByGUID(pBindingObj->GetGuid()); binding.m_pObject != nullptr && binding.m_pType == plGetStaticRTTI<plSequenceBinding>())
+  {
+    if (!IsTrackPreviewed(static_cast<const plSequenceBinding*>(binding.m_pObject), pTrack))
+      return;
+  }
+  else if (pTrack->m_bMuted)
+  {
+    return;
+  }
+
   const plString sObjectPath = pBindingObj->GetTypeAccessor().GetValue("ObjectPath").ConvertTo<plString>();
 
   FindTrackKeys(sObjectPath.GetData(), pTrack->m_sComponentType.GetData(), pTrack->m_sPropertyPath.GetData(), keys).IgnoreResult();
@@ -711,6 +857,7 @@ void plSequenceAssetDocument::ApplyAnimation()
   UpdateClipPreview();
   SendPreviewTime();
   SendSubtitlePreview();
+  SendClipStatePreview();
 }
 
 void plSequenceAssetDocument::SendSubtitlePreview()
@@ -804,7 +951,7 @@ void plSequenceAssetDocument::UpdateClipPreview()
   plMap<plUuid, plString> payloads;
   plMap<plUuid, plUuid> owners; ///< clip -> binding object guid, invalid for sequence-level clips
 
-  auto collect = [&](const plDocumentObject* pOwnerObj, const plUuid& bindingGuid)
+  auto collect = [&](const plDocumentObject* pOwnerObj, const plSequenceBinding* pBinding, const plUuid& bindingGuid)
   {
     if (pOwnerObj == nullptr)
       return;
@@ -817,7 +964,7 @@ void plSequenceAssetDocument::UpdateClipPreview()
         continue;
 
       const plSequenceClip* pClip = GetClip(clipGuid.Get<plUuid>());
-      if (pClip == nullptr)
+      if (pClip == nullptr || !IsClipPreviewed(pBinding, pClip))
         continue;
 
       // audio clips play their trigger, dialogue lines their voice line
@@ -843,7 +990,7 @@ void plSequenceAssetDocument::UpdateClipPreview()
   };
 
   const plDocumentObject* pPropObj = GetPropertyObject();
-  collect(pPropObj, plUuid()); // sequence-level clips, which have no bound object
+  collect(pPropObj, nullptr, plUuid()); // sequence-level clips, which have no bound object
 
   const plInt32 iBindingCount = pPropObj->GetTypeAccessor().GetCount("Bindings");
   for (plInt32 b = 0; b < iBindingCount; ++b)
@@ -854,7 +1001,12 @@ void plSequenceAssetDocument::UpdateClipPreview()
 
     const plDocumentObject* pBindingObj = GetObjectManager()->GetObject(bindingGuid.Get<plUuid>());
     const plDocumentObject* pBoundObj = ResolveBindingObject(bindingGuid.Get<plUuid>());
-    collect(pBindingObj, pBoundObj != nullptr ? pBoundObj->GetGuid() : plUuid());
+
+    auto native = m_Context.GetObjectByGUID(bindingGuid.Get<plUuid>());
+    if (native.m_pObject == nullptr || native.m_pType != plGetStaticRTTI<plSequenceBinding>())
+      continue;
+
+    collect(pBindingObj, static_cast<const plSequenceBinding*>(native.m_pObject), pBoundObj != nullptr ? pBoundObj->GetGuid() : plUuid());
   }
 
   auto send = [this](plStringView sVerb, const plUuid& objectGuid, plStringView sPayload)
@@ -1592,6 +1744,9 @@ void plSequenceAssetDocument::SetPilotCamera(bool bEnable)
 
   m_bPilotCamera = bEnable;
 
+  // a transition is only laid over the viewports while they look through the cut cameras
+  SendClipStatePreview();
+
   // the window drives the viewport from this on its next redraw
   plSequenceAssetEvent e;
   e.m_pDocument = this;
@@ -1669,12 +1824,12 @@ bool plSequenceAssetDocument::GetCutCameraAtTick(plInt64 iAtTick, plTransform& o
   if (!ResolveCutCamera(pActiveCut, out_transform, out_fFov, sWhyNot))
     return false;
 
-  // Overlapping the previous shot's tail is what authors a blend, so the pilot has to honour it or
-  // the viewport hard-cuts while the timeline says otherwise.
-  if (pPreviousCut != nullptr)
+  // A camera blend moves the camera from the previous cut's pose, so the pilot has to follow it or the viewport
+  // hard-cuts while the timeline says otherwise. The other transitions mix pictures, which the engine side draws.
+  if (pPreviousCut != nullptr && pActiveCut->GetTypeAccessor().GetValue("Transition").ConvertTo<plInt64>() == plSequenceTransitionType::CameraBlend)
   {
-    const plInt64 iPrevEnd = iPreviousStart + plMath::Max<plInt64>(1, pPreviousCut->GetTypeAccessor().GetValue("DurationTicks").ConvertTo<plInt64>());
-    const plInt64 iOverlap = iPrevEnd - iActiveStart;
+    const plInt64 iOverlap = pActiveCut->GetTypeAccessor().GetValue("TransitionTicks").ConvertTo<plInt64>();
+    const plInt64 iPrevEnd = iActiveStart + iOverlap;
 
     if (iOverlap > 0 && iAtTick < iPrevEnd)
     {
@@ -1685,8 +1840,8 @@ bool plSequenceAssetDocument::GetCutCameraAtTick(plInt64 iAtTick, plTransform& o
       if (ResolveCutCamera(pPreviousCut, prevTransform, fPrevFov, sIgnored))
       {
         const float fLerp = (float)((double)(iAtTick - iActiveStart) / (double)iOverlap);
-        // smoothstep, matching the runtime - a linear camera move starts and stops visibly
-        const float fEased = plMath::Clamp(fLerp * fLerp * (3.0f - 2.0f * fLerp), 0.0f, 1.0f);
+        const auto ease = static_cast<plSequenceBlendCurve::Enum>(pActiveCut->GetTypeAccessor().GetValue("TransitionEase").ConvertTo<plInt64>());
+        const float fEased = plSequenceBlendCurve::Apply(ease, fLerp);
 
         plTransform blended;
         blended.m_vPosition = plMath::Lerp(prevTransform.m_vPosition, out_transform.m_vPosition, fEased);
@@ -1700,6 +1855,37 @@ bool plSequenceAssetDocument::GetCutCameraAtTick(plInt64 iAtTick, plTransform& o
   }
 
   return true;
+}
+
+void plSequenceAssetDocument::CompileCameraCuts(const plSequenceData* pData, plDynamicArray<plSequenceCameraCutDesc>& out_cuts, plDynamicArray<const plSequenceCameraCut*>* out_pSources)
+{
+  // the runtime scans these in time order to find the active cut, and a transition is from the cut before
+  plHybridArray<const plSequenceCameraCut*, 8> sortedCuts;
+  for (const plSequenceCameraCut* pCut : pData->m_CameraCuts)
+    sortedCuts.PushBack(pCut);
+
+  sortedCuts.Sort([](const plSequenceCameraCut* lhs, const plSequenceCameraCut* rhs) -> bool
+    { return lhs->m_uiStartTick < rhs->m_uiStartTick; });
+
+  out_cuts.Clear();
+  if (out_pSources != nullptr)
+    out_pSources->Clear();
+
+  for (const plSequenceCameraCut* pCut : sortedCuts)
+  {
+    plSequenceCameraCutDesc& cutDesc = out_cuts.ExpandAndGetRef();
+    cutDesc.m_sCameraObjectPath = pCut->m_sCameraObjectPath;
+    cutDesc.m_uiStartTick = pCut->m_uiStartTick;
+    cutDesc.m_Transition = pCut->m_Transition;
+    cutDesc.m_uiBlendInTicks = pCut->m_Transition == plSequenceTransitionType::Cut ? 0 : pCut->m_uiTransitionTicks;
+    cutDesc.m_TransitionEase = pCut->m_TransitionEase;
+    cutDesc.m_TransitionDirection = pCut->m_TransitionDirection;
+    cutDesc.m_TransitionColor = pCut->m_TransitionColor;
+    cutDesc.m_fTransitionSoftness = pCut->m_fTransitionSoftness;
+
+    if (out_pSources != nullptr)
+      out_pSources->PushBack(pCut);
+  }
 }
 
 plUuid plSequenceAssetDocument::FindCameraCutAtTick(plInt64 iTick) const
@@ -1732,6 +1918,19 @@ plUuid plSequenceAssetDocument::FindCameraCutAtTick(plInt64 iTick) const
   }
 
   return result;
+}
+
+const plDocumentObject* plSequenceAssetDocument::ResolveCutCameraObject(const plDocumentObject* pCutObj) const
+{
+  const plString sPath = pCutObj->GetTypeAccessor().GetValue("CameraPath").ConvertTo<plString>();
+  if (sPath.IsEmpty())
+    return nullptr;
+
+  plHybridArray<plPropertyReference, 1> keys;
+  if (const_cast<plSequenceAssetDocument*>(this)->FindTrackKeys(sPath.GetData(), "", "Name", keys).Failed() || keys.IsEmpty())
+    return nullptr;
+
+  return GetObjectManager()->GetObject(keys[0].m_Object);
 }
 
 bool plSequenceAssetDocument::ResolveCutCamera(const plDocumentObject* pCutObj, plTransform& out_transform, float& out_fFov, plStringBuilder& out_sWhyNot) const
@@ -1915,7 +2114,12 @@ plUuid plSequenceAssetDocument::AddClip(const plUuid& bindingGuid, plSequenceCli
   const plDocumentObject* pClipObj = accessor.GetObject(clipGuid);
   PL_VERIFY(acc.SetValueByName(pClipObj, "Kind", (plInt64)kind).Succeeded(), "");
   PL_VERIFY(acc.SetValueByName(pClipObj, "StartTick", uiStartTick).Succeeded(), "");
-  PL_VERIFY(acc.SetValueByName(pClipObj, szPayloadProperty, szPayload).Succeeded(), "");
+
+  // an activation clip names nothing: it is the span itself
+  if (kind != plSequenceClipKind::Activation)
+  {
+    PL_VERIFY(acc.SetValueByName(pClipObj, szPayloadProperty, szPayload).Succeeded(), "");
+  }
 
   acc.FinishTransaction();
   return clipGuid;
@@ -2245,16 +2449,16 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
   PL_IGNORE_UNUSED(AssetHeader);
   PL_IGNORE_UNUSED(transformFlags);
 
-  const plSequenceData* pData = GetProperties();
-
   plSequenceResourceDescriptor descriptor;
-  descriptor.m_uiFramesPerSecond = pData->m_uiFramesPerSecond;
-  descriptor.m_uiDurationTicks = pData->m_uiDurationTicks;
-  descriptor.m_uiGameplayBlendInTicks = pData->m_uiGameplayBlendInTicks;
-  descriptor.m_uiGameplayBlendOutTicks = pData->m_uiGameplayBlendOutTicks;
-  descriptor.m_GameplayBlendCurve = pData->m_GameplayBlendCurve;
+  BuildDescriptor(*GetProperties(), descriptor);
 
-  auto fillClip = [](const plSequenceClip* pClip, plSequenceClipDesc& out_desc)
+  descriptor.Save(stream);
+  return plTransformStatus(PL_SUCCESS);
+}
+
+namespace
+{
+  void FillClipDesc(const plSequenceClip* pClip, plSequenceClipDesc& out_desc)
   {
     out_desc.m_Kind = pClip->m_Kind;
     out_desc.m_sPayload = pClip->m_sPayload;
@@ -2268,6 +2472,42 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
     out_desc.m_sSpeaker = pClip->m_sSpeaker;
     out_desc.m_sText = pClip->m_sText;
     out_desc.m_sVoice = pClip->m_sVoice;
+    out_desc.m_bLoop = pClip->m_bLoop;
+    out_desc.m_bHoldLastFrame = pClip->m_bHoldLastFrame;
+  }
+
+  void FillCurve(const plSingleCurveData& curve, plCurve1D& out_curve)
+  {
+    curve.ConvertToRuntimeData(out_curve);
+    out_curve.SortControlPoints();
+    out_curve.ApplyTangentModes();
+    out_curve.ClampTangents();
+  }
+} // namespace
+
+void plSequenceAssetDocument::BuildDescriptor(const plSequenceData& data, plSequenceResourceDescriptor& out_descriptor)
+{
+  const plSequenceData* pData = &data;
+  plSequenceResourceDescriptor& descriptor = out_descriptor;
+
+  descriptor.m_uiFramesPerSecond = pData->m_uiFramesPerSecond;
+  descriptor.m_uiDurationTicks = pData->m_uiDurationTicks;
+  descriptor.m_uiGameplayBlendInTicks = pData->m_uiGameplayBlendInTicks;
+  descriptor.m_uiGameplayBlendOutTicks = pData->m_uiGameplayBlendOutTicks;
+  descriptor.m_GameplayBlendCurve = pData->m_GameplayBlendCurve;
+
+  // a muted clip is not part of the compiled sequence
+  auto fillClips = [](const plDynamicArray<plSequenceClip*>& clips, plDynamicArray<plSequenceClipDesc>& out_clips)
+  {
+    for (const plSequenceClip* pClip : clips)
+    {
+      if (!pClip->m_bMuted)
+        FillClipDesc(pClip, out_clips.ExpandAndGetRef());
+    }
+
+    // the runtime walks these in order to decide what should be playing
+    out_clips.Sort([](const plSequenceClipDesc& lhs, const plSequenceClipDesc& rhs) -> bool
+      { return lhs.m_uiStartTick < rhs.m_uiStartTick; });
   };
 
   // Event keys are stored as event strings ("!Name:Parameter"); the runtime gets them parsed.
@@ -2295,12 +2535,22 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
 
   for (const plSequenceBinding* pBinding : pData->m_Bindings)
   {
+    // Muted means "not in the game". Solo is a preview aid only and never changes what is compiled.
+    if (pBinding->m_bMuted)
+      continue;
+
     plSequenceBindingDesc& bindingDesc = descriptor.m_Bindings.ExpandAndGetRef();
     bindingDesc.m_sName = pBinding->m_sName;
     bindingDesc.m_sObjectSearchSequence = pBinding->m_sObjectSearchSequence;
+    bindingDesc.m_sSpawnPrefab = pBinding->m_sSpawnPrefab;
+    bindingDesc.m_vSpawnPosition = pBinding->m_vSpawnPosition;
+    bindingDesc.m_qSpawnRotation = pBinding->m_qSpawnRotation;
 
     for (const plSequenceTrack* pTrack : pBinding->m_Tracks)
     {
+      if (pTrack->m_bMuted)
+        continue;
+
       plSequenceTrackDesc& trackDesc = bindingDesc.m_Tracks.ExpandAndGetRef();
       trackDesc.m_sComponentType = pTrack->m_sComponentType;
       trackDesc.m_sPropertyPath = pTrack->m_sPropertyPath;
@@ -2313,69 +2563,33 @@ plTransformStatus plSequenceAssetDocument::InternalTransformAsset(plStreamWriter
       }
       else
       {
-        pTrack->m_FloatCurve.ConvertToRuntimeData(trackDesc.m_FloatCurve);
-        trackDesc.m_FloatCurve.SortControlPoints();
-        trackDesc.m_FloatCurve.ApplyTangentModes();
-        trackDesc.m_FloatCurve.ClampTangents();
+        FillCurve(pTrack->m_FloatCurve, trackDesc.m_FloatCurve);
       }
     }
 
-    for (const plSequenceClip* pClip : pBinding->m_Clips)
-    {
-      fillClip(pClip, bindingDesc.m_Clips.ExpandAndGetRef());
-    }
-
+    fillClips(pBinding->m_Clips, bindingDesc.m_Clips);
     fillEvents(pBinding->m_EventTrack, bindingDesc.m_Events);
-
-    // the runtime walks these in order to decide what should be playing
-    bindingDesc.m_Clips.Sort([](const plSequenceClipDesc& lhs, const plSequenceClipDesc& rhs) -> bool
-      { return lhs.m_uiStartTick < rhs.m_uiStartTick; });
   }
 
+  for (const plSequenceTrack* pTrack : pData->m_GlobalTracks)
   {
-    // Sorted first, because the blend of each cut is how far the previous one reaches past its
-    // start - which only means anything in time order.
-    plHybridArray<const plSequenceCameraCut*, 8> sortedCuts;
-    for (const plSequenceCameraCut* pCut : pData->m_CameraCuts)
-      sortedCuts.PushBack(pCut);
+    if (pTrack->m_bMuted || pTrack->m_FloatCurve.m_ControlPoints.IsEmpty())
+      continue;
 
-    sortedCuts.Sort([](const plSequenceCameraCut* lhs, const plSequenceCameraCut* rhs) -> bool
-      { return lhs->m_uiStartTick < rhs->m_uiStartTick; });
-
-    for (plUInt32 c = 0; c < sortedCuts.GetCount(); ++c)
-    {
-      plSequenceCameraCutDesc& cutDesc = descriptor.m_CameraCuts.ExpandAndGetRef();
-      cutDesc.m_sCameraObjectPath = sortedCuts[c]->m_sCameraObjectPath;
-      cutDesc.m_uiStartTick = sortedCuts[c]->m_uiStartTick;
-
-      // Overlap is the blend: the previous shot running past this one's start is exactly the window
-      // the two cameras are cross-faded over.
-      cutDesc.m_uiBlendInTicks = 0;
-      if (c > 0)
-      {
-        const plUInt64 uiPrevEnd = sortedCuts[c - 1]->m_uiStartTick + sortedCuts[c - 1]->m_uiDurationTicks;
-        if (uiPrevEnd > cutDesc.m_uiStartTick)
-          cutDesc.m_uiBlendInTicks = uiPrevEnd - cutDesc.m_uiStartTick;
-      }
-    }
+    plSequenceGlobalTrackDesc& trackDesc = descriptor.m_GlobalTracks.ExpandAndGetRef();
+    trackDesc.m_Kind = pTrack->m_GlobalKind;
+    trackDesc.m_sName = pTrack->m_sGlobalName;
+    trackDesc.m_Color = pTrack->m_GlobalColor;
+    FillCurve(pTrack->m_FloatCurve, trackDesc.m_Curve);
   }
 
-  for (const plSequenceClip* pClip : pData->m_Clips)
-  {
-    fillClip(pClip, descriptor.m_Clips.ExpandAndGetRef());
-  }
+  CompileCameraCuts(pData, descriptor.m_CameraCuts);
 
-  descriptor.m_Clips.Sort([](const plSequenceClipDesc& lhs, const plSequenceClipDesc& rhs) -> bool
-    { return lhs.m_uiStartTick < rhs.m_uiStartTick; });
-
-  // the runtime scans these in order to find the active cut
-  descriptor.m_CameraCuts.Sort([](const plSequenceCameraCutDesc& lhs, const plSequenceCameraCutDesc& rhs) -> bool
-    { return lhs.m_uiStartTick < rhs.m_uiStartTick; });
+  fillClips(pData->m_Clips, descriptor.m_Clips);
 
   fillEvents(pData->m_EventTrack, descriptor.m_Events);
-
-  descriptor.Save(stream);
-  return plTransformStatus(PL_SUCCESS);
 }
+
+#include <EditorPluginSequencer/SequenceAsset/SequenceAssetEditing.inl>
 
 PL_STATICLINK_FILE(EditorPluginSequencer, EditorPluginSequencer_SequenceAsset_SequenceAsset);

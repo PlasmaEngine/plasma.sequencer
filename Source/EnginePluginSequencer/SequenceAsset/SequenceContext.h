@@ -2,6 +2,8 @@
 
 #include <EditorEngineProcessFramework/EngineProcess/EngineProcessDocumentContext.h>
 #include <EnginePluginSequencer/EnginePluginSequencerDLL.h>
+#include <SequencerPlugin/Playback/SequenceAnimPoser.h>
+#include <SequencerPlugin/Playback/SequenceTransitionCompositor.h>
 
 /// \brief Engine-process document context for Sequence assets.
 ///
@@ -119,4 +121,39 @@ private:
   /// Largest single step handed to the simulation. A stable physics setup becomes an explosion when
   /// given one enormous step after a slow editor frame.
   static constexpr double MaxStepSeconds = 1.0 / 30.0;
+
+  // Animation, activation and fade preview. The editor evaluates the clips and tracks at the playhead and sends
+  // the result; this process applies it to the world it owns.
+  void PreviewAnimation(plStringView sValue);
+  void PreviewActivation(plStringView sValue);
+
+  /// One object the preview is posing in place of its own animation components.
+  struct AnimPreview
+  {
+    plUuid m_Object;
+    plUniquePtr<plSequenceAnimPoser> m_pPoser;
+  };
+
+  plDynamicArray<AnimPreview> m_AnimPreviews;
+
+  /// The active flag each object had before an activation track drove it.
+  plHashTable<plUuid, bool> m_OriginalActive;
+
+  float m_fFadePreview = 0.0f; ///< 0 for no fade
+  plColor m_FadePreviewColor = plColor::Black;
+  plUInt64 m_uiFadeFrame = plMath::MaxValue<plUInt64>(); ///< render frame the fade was last queued for
+
+  /// The views a preview cover (fade, dip, transition) is drawn over: the editor's viewports, and while rendering to
+  /// disk the thumbnail view the frames are captured from.
+  void GetPreviewTargetViews(bool bViewports, plHybridArray<plViewHandle, 4>& out_views) const;
+
+  /// Shows the dissolve, wipe or push the editor resolved at the playhead, or hides it.
+  void UpdateTransitionPreview();
+
+  plUniquePtr<plSequenceTransitionCompositor> m_pTransitionCompositor;
+  plSequenceTransitionState m_TransitionPreview;
+  plUuid m_TransitionOutgoing; ///< the outgoing cut's camera object
+  plUuid m_TransitionIncoming; ///< the incoming cut's camera object, for a push
+  bool m_bTransitionOverViewports = false; ///< the editor's viewports look through the cut cameras (pilot)
+  plEngineProcessViewContext* m_pThumbnailView = nullptr; ///< the view a render to disk captures, while it exists
 };

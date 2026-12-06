@@ -5,8 +5,13 @@
 #include <Core/World/Component.h>
 #include <Core/World/World.h>
 #include <Foundation/Types/UniquePtr.h>
+#include <SequencerPlugin/Playback/SequenceAnimPoser.h>
 #include <SequencerPlugin/Resources/SequenceResource.h>
 #include <SequencerPlugin/SequencerPluginDLL.h>
+
+class plCameraComponent;
+
+class plCVar;
 
 /// \brief Sent by plSequencePlayerComponent when playback reaches the end of the sequence
 /// (not sent when looping). The script hook for "resume gameplay after the cutscene".
@@ -53,7 +58,31 @@ struct PL_SEQUENCER_DLL plMsgSequenceSubtitle : public plEventMessage
   plTime m_Duration;    ///< how long the line stays up
 };
 
-using plSequencePlayerComponentManager = plComponentManagerSimple<class plSequencePlayerComponent, plComponentUpdateType::WhenSimulating>;
+/// \brief Sent whenever a fade track changes how much of the screen is covered.
+///
+/// The player draws the fade itself unless its Draw Fade option is off; a game with its own screen fade turns that
+/// off and fades from this message instead.
+struct PL_SEQUENCER_DLL plMsgSequenceFade : public plEventMessage
+{
+  PL_DECLARE_MESSAGE_TYPE(plMsgSequenceFade, plEventMessage);
+
+  plColor m_Color = plColor::Black;
+  float m_fAmount = 0.0f; ///< 0 is clear, 1 is fully covered
+};
+
+/// \brief Points one of a sequence's bindings at a different object than the one it was authored against.
+///
+/// This is how one sequence is reused on different actors: the binding keeps its tracks and clips and only its
+/// target changes.
+struct PL_SEQUENCER_DLL plSequenceBindingOverride
+{
+  plString m_sBinding;    ///< the binding's name, as the Sequencer's outliner shows it
+  plString m_sObjectPath; ///< named-object path, resolved like an authored binding path
+};
+
+PL_DECLARE_REFLECTABLE_TYPE(PL_SEQUENCER_DLL, plSequenceBindingOverride);
+
+using plSequencePlayerComponentManager =plComponentManagerSimple<class plSequencePlayerComponent, plComponentUpdateType::WhenSimulating>;
 
 /// \brief Plays a Sequence asset at runtime: resolves the sequence's bindings to live scene
 /// objects and drives their properties from the compiled tracks every frame.
@@ -102,17 +131,47 @@ public:
   /// from plMsgSequenceSubtitle.
   bool m_bShowSubtitles = true; // [ property ]
 
+  /// Draw fade tracks over the view. Off for games that fade the screen themselves from plMsgSequenceFade.
+  bool m_bDrawFade = true; // [ property ]
+
+  /// Bindings pointed at other objects than the sequence was authored against. Read when playback starts.
+  plDynamicArray<plSequenceBindingOverride> m_BindingOverrides; // [ property ]
+
+  /// \brief Points a binding at an object by handle. Wins over m_BindingOverrides. An invalid handle removes it.
+  /// Takes effect the next time playback starts from a stopped player.
+  void SetBindingOverride(plStringView sBinding, const plGameObjectHandle& hObject);
+
+  /// \brief The same by named-object path, for scripts. An empty path removes the override.
+  void SetBindingOverridePath(plStringView sBinding, plStringView sObjectPath); // [ scriptable ]
+
   void Play();  // [ scriptable ]
   void Pause(); // [ scriptable ]
   void Stop();  // [ scriptable ]
 
-  bool IsPlaying() const { return m_bPlaying; }
-  plTime GetPlaybackTime() const { return m_PlaybackTime; }
+  /// \brief Plays only the part of the sequence between two times, starting at \a start. Looping repeats that part.
+  /// A negative speed plays it from \a end back to \a start.
+  void PlayRange(plTime start, plTime end); // [ scriptable ]
+
+  /// \brief Goes back to playing the whole sequence. Does not move the playhead.
+  void ClearRange(); // [ scriptable ]
+
+  bool IsPlaying() const { return m_bPlaying; } // [ scriptable ]
+  plTime GetPlaybackTime() const { return m_PlaybackTime; } // [ scriptable ]
+
+  /// \brief Length of the sequence, zero while it is not loaded.
+  plTime GetDuration() const; // [ scriptable ]
+
+  void SetSpeed(float fSpeed) { m_fSpeed = fSpeed; } // [ scriptable ]
+  float GetSpeed() const { return m_fSpeed; }        // [ scriptable ]
+
+  /// \brief How much of the screen the fade tracks cover right now, and in which colour.
+  float GetFadeAmount() const { return m_fFadeAmount; }
+  const plColor& GetFadeColor() const { return m_FadeColor; }
 
   /// \brief Seeks. Event keys between the old and the new time do not fire, except the ones marked
   /// "fire even if skipped" when seeking forwards - which is what lets a skipped cutscene still hand
   /// control back.
-  void SetPlaybackTime(plTime time);
+  void SetPlaybackTime(plTime time); // [ scriptable ]
 
   /// \brief Seeks to the end, as a "skip cutscene" button would.
   void Skip(); // [ scriptable ]
@@ -226,6 +285,55 @@ protected:
 
   void DrawSubtitle();
 
+  // ---- animation clips, activation, spawnables, sequence-level tracks --------
+
+  /// One object's animation clips. The player poses the object itself from the playhead, so the pose is right for
+  /// any frame however the playhead got there.
+  struct AnimTarget
+  {
+    plGameObjectHandle m_hObject;
+    plHybridArray<const plSequenceClipDesc*, 4> m_Clips;
+    plHybridArray<plAnimationClipResourceHandle, 4> m_hClips; ///< parallel to m_Clips
+    plSequenceAnimPoser m_Poser;
+  };
+
+  /// One object whose active flag the sequence owns, and the flag it had before.
+  struct ActivationTarget
+  {
+    plGameObjectHandle m_hObject;
+    plHybridArray<const plSequenceClipDesc*, 4> m_Clips;
+    bool m_bOriginalActive = true;
+  };
+
+  /// A console variable a track drives, and the value to put back.
+  struct CVarState
+  {
+    const plSequenceGlobalTrackDesc* m_pTrack = nullptr;
+    plCVar* m_pCVar = nullptr;
+    double m_fOriginal = 0.0;
+  };
+
+  /// \brief Resolves a binding to its objects, honouring overrides. A shot asks the sequence it belongs to.
+  void ResolveBinding(const plSequenceBindingDesc& binding, const plRTTI* pComponentRtti, plHybridArray<plGameObject*, 8>& out_targets);
+
+  /// \brief Creates the prefab of every spawnable binding, below the owner of the outermost player.
+  void SpawnBindings();
+
+  /// \brief Registers the animation and activation clips among \a clips, which all act on \a pObject.
+  void AddPosedAndActivatedClips(const plDynamicArray<plSequenceClipDesc>& clips, plGameObject* pObject);
+
+  void UpdateAnimationPoses(plUInt64 uiTick);
+  void UpdateActivation(plUInt64 uiTick);
+  void ApplyGlobalTracks(plTime lookupTime);
+  void DrawFade();
+
+  /// \brief Undoes everything the sequence changed outside its own tracks: poses it took over, active flags, the
+  /// clock speed, console variables, the fade, and the objects it spawned.
+  void RestoreWorldState();
+
+  plTime GetRangeStart() const;
+  plTime GetRangeEnd() const;
+
   plEventMessageSender<plMsgSequenceFinished> m_SequenceFinishedMsgSender; // [ event ]
   plEventMessageSender<plMsgGenericEvent> m_EventTrackMsgSender;          // [ event ]
   plEventMessageSender<plMsgSequenceEvent> m_SequenceEventMsgSender;      // [ event ]
@@ -246,6 +354,8 @@ protected:
     plComponentHandle m_hCamera;
     plUInt64 m_uiStartTick = 0;
     plUInt64 m_uiBlendInTicks = 0;
+    plUInt32 m_uiDescIndex = 0;                     ///< the cut in the compiled cut list
+    plEnum<plSequenceTransitionType> m_Transition; ///< only a camera blend moves the camera
   };
 
   plUniquePtr<plSequenceResourceDescriptor> m_pPlayingDesc;
@@ -295,4 +405,41 @@ protected:
   const plSequenceClipDesc* m_pActiveLine = nullptr;
   plString m_sActiveLineText;
   plUInt64 m_uiSubtitleFrame = plMath::MaxValue<plUInt64>(); ///< render frame the line was last queued for
+
+  plDynamicArray<plUniquePtr<AnimTarget>> m_AnimTargets;
+  plHybridArray<ActivationTarget, 2> m_ActivationTargets;
+  plHybridArray<CVarState, 2> m_CVars;
+  plHybridArray<plGameObjectHandle, 2> m_SpawnedObjects;
+  plHashTable<plString, plGameObjectHandle> m_HandleOverrides;
+
+  plTime m_RangeStart;
+  plTime m_RangeEnd; ///< zero plays to the end of the sequence
+
+  float m_fFadeAmount = 0.0f;
+  plColor m_FadeColor = plColor::Black;
+
+  double m_fOriginalClockSpeed = 1.0;
+  bool m_bClockSpeedTaken = false;
+
+  /// The next Play starts the sequence rather than resuming it: it captures the gameplay camera and fires keys on
+  /// the first tick.
+  bool m_bFreshStart = true;
+
+  plEventMessageSender<plMsgSequenceFade> m_FadeMsgSender; // [ event ]
+
+  // ---- camera cut transitions (0.7.0) ----
+
+  /// Dips, dissolves, wipes and pushes at the playhead. A dip covers the view through the fade cover; the others
+  /// show the outgoing camera's picture over the view.
+  void ApplyTransitions(plUInt64 uiTick);
+
+  /// The fade cover shows the stronger of the fade tracks and a dip, and reports changes to it.
+  void UpdateFadeCover(float fDip, const plColor& dipColor);
+
+  /// The camera of the cut at an index of the compiled cut list, nullptr if it found none.
+  const plCameraComponent* FindCutCamera(plInt32 iDescIndex) const;
+
+  plUniquePtr<class plSequenceTransitionCompositor> m_pTransitionCompositor; ///< created with the first picture transition
+  float m_fTrackFade = 0.0f;                                                  ///< what the fade tracks alone cover
+  plColor m_TrackFadeColor = plColor::Black;
 };

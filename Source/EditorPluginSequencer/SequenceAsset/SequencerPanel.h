@@ -4,6 +4,7 @@
 #include <EditorPluginSequencer/SequenceAsset/SequenceTrackView.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Menu.h>
+#include <EditorUi/Runtime.h>
 #include <EditorUi/SearchMenu.h>
 #include <Foundation/Types/UniquePtr.h>
 
@@ -125,4 +126,33 @@ private:
   plDynamicArray<PickedProperty> m_PickerProperties;
   plDynamicArray<const plDocumentObject*> m_MenuCameras;
   plDynamicArray<plString> m_MenuTriggers;
+
+  /// Runs the sequence validator and lists what it found in a menu under the Check button; picking a finding selects
+  /// what it is about.
+  void ShowValidation();
+
+  /// Asks for a folder name and moves the binding there.
+  void SetBindingFolderByPrompt(const plUuid& bindingGuid);
+
+  /// Renames a folder, or with bDissolve takes every binding out of it.
+  void RenameFolder(plStringView sFolder, bool bDissolve);
+
+  /// A sequence-level track's own setting: the fade colour, or the console variable's name.
+  void EditGlobalTrack(const plUuid& trackGuid, plUInt32 uiWhat);
+
+  plUInt32 m_uiValidate = 0;
+  plDynamicArray<plSequenceIssue> m_Issues; ///< what the open findings menu lists
+
+  /// The bar under the transport while rows are isolated: how many show, solo them, show all again.
+  void CreateIsolateBar();
+  void UpdateIsolationState();
+
+  plEditorUiControlStrip* m_pIsolateBar = nullptr; ///< a child content, hidden unless isolating
+  plUInt32 m_uiIsolateCount = 0;
+  plUInt32 m_uiIsolateSolo = 0;
+  plUInt32 m_uiIsolateShowAll = 0;
+  plUInt32 m_uiCurves = 0;  ///< transport: curves of the selected rows, or of every row with none selected
+  plUInt32 m_uiIsolate = 0; ///< transport: isolate the selected rows, or show all again
+
+  plEditorUiTimerGroup m_Timers; ///< opens the Render dialog after the click that asked for it
 };

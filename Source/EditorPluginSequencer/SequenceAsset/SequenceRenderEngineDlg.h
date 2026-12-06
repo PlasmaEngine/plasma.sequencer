@@ -59,6 +59,9 @@ private:
     Video,
     Codec,
     Quality,
+    Frames,
+    Samples,
+    WarmUp,
   };
 
   /// An entry of the Video dropdown: an encoder this machine can run, or the PNG sequence alone (-1).
@@ -72,7 +75,7 @@ private:
   struct Codec
   {
     plString m_sLabel;
-    plVideoCodec::Enum m_Codec = plVideoCodec::H264;
+    plSequenceVideoCodec::Enum m_Codec = plSequenceVideoCodec::H264;
   };
 
   // settings
@@ -80,7 +83,7 @@ private:
   void GatherCodecs();
   bool IsEncoding() const;
   plInt32 GetEncoderKind() const;
-  plVideoCodec::Enum GetSelectedCodec() const;
+  plSequenceVideoCodec::Enum GetSelectedCodec() const;
   plStringView GetCodecToolTip() const;
   plString ReadFolder() const;
   void WriteFolder(plStringView sFolder);
@@ -137,4 +140,18 @@ private:
   plRectFloat m_QualityRect = plRectFloat(0, 0, 0, 0);
 
   plEditorUiTimerGroup m_Timers; ///< the deferred render steps and the frame timeouts; stopped when the dialog goes
+
+  /// The capture settings the dialog shows: size, rate, range (the playback range when one is set), frame format,
+  /// samples per frame, warm-up and the encoder.
+  void FillCaptureDesc(plSequenceCaptureDesc& out_desc) const;
+
+  /// Saves these settings as a job in the project's render queue file and shows the command line that renders it.
+  void AddToQueue();
+
+  plUInt32 m_uiFrameFormat = 0; ///< index into the frame formats: PNG, EXR, JPG
+  plUInt32 m_uiSamples = 0;     ///< index into the samples-per-frame choices
+  plUInt32 m_uiWarmUp = 0;      ///< index into the warm-up choices
+  plRectFloat m_FramesRect = plRectFloat(0, 0, 0, 0);
+  plRectFloat m_SamplesRect = plRectFloat(0, 0, 0, 0);
+  plRectFloat m_WarmUpRect = plRectFloat(0, 0, 0, 0);
 };

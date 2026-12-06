@@ -24,6 +24,19 @@ public:
 
   plSingleCurveData m_FloatCurve;
   plColorGradientAssetData m_ColorGradient;
+
+  /// A muted track is left out of the preview and of the compiled sequence. A locked track cannot be edited in the
+  /// timeline. While anything in the sequence is soloed, only soloed rows (and what they contain) are previewed; solo
+  /// never changes the compiled sequence.
+  bool m_bMuted = false;
+  bool m_bLocked = false;
+  bool m_bSolo = false;
+
+  /// Sequence-level tracks only (the ones in plSequenceData::m_GlobalTracks): what the curve drives. They belong to
+  /// no binding and use m_FloatCurve; the fields above the curve stay empty.
+  plEnum<plSequenceGlobalTrackKind> m_GlobalKind;
+  plString m_sGlobalName;                 ///< console variable track: the variable's name
+  plColor m_GlobalColor = plColor::Black; ///< fade track: the colour faded to
 };
 
 /// \brief A span on a binding: something that starts, runs and stops - a sound trigger, an
@@ -49,6 +62,14 @@ public:
   plString m_sText;                ///< dialogue: fallback text when the text key has no translation
   plString m_sVoice;               ///< dialogue: voice line trigger
   bool m_bHoldForVoice = true;     ///< dialogue: the clip takes the voice line's length (editor only)
+  bool m_bLoop = false;            ///< animation: repeats under the clip
+  bool m_bHoldLastFrame = false;   ///< animation: the last pose stays after the clip until the next one starts
+  bool m_bMuted = false;           ///< left out of the preview and of the compiled sequence
+
+  bool GetLoop() const { return m_bLoop; }
+  void SetLoop(bool bValue) { m_bLoop = bValue; }
+  bool GetHoldLastFrame() const { return m_bHoldLastFrame; }
+  void SetHoldLastFrame(bool bValue) { m_bHoldLastFrame = bValue; }
 
   // The payloads are reflected by the derived types, not here, so each kind can name them for what
   // they are and carry the right editing attribute - a trigger dropdown is wrong for a sub-sequence.
@@ -115,6 +136,15 @@ public:
   }
 };
 
+/// \brief A span during which the bound object is active. Outside every such span the object is inactive.
+class plSequenceActivationClip : public plSequenceClip
+{
+  PL_ADD_DYNAMIC_REFLECTION(plSequenceActivationClip, plSequenceClip);
+
+public:
+  plSequenceActivationClip() { m_Kind = plSequenceClipKind::Activation; }
+};
+
 /// \brief Characters per second above which a subtitle is too fast to read comfortably.
 inline constexpr double plSequenceMaxReadingSpeed = 17.0;
 
@@ -148,6 +178,28 @@ public:
   /// Events sent to the bound object itself. Each key's name is an event string, see
   /// plSequenceEventDesc::ParseEventString.
   plEventTrackData m_EventTrack;
+
+  /// Not empty for a spawnable binding: the player creates this prefab when the sequence starts, names it after the
+  /// binding's object path and removes it when the sequence stops. The transform is local to the player's object.
+  plString m_sSpawnPrefab;
+  plVec3 m_vSpawnPosition = plVec3::MakeZero();
+  plQuat m_qSpawnRotation = plQuat::MakeIdentity();
+
+  const char* GetSpawnPrefab() const { return m_sSpawnPrefab; }
+  void SetSpawnPrefab(const char* szValue) { m_sSpawnPrefab = szValue; }
+
+  /// A muted binding is left out of the preview and of the compiled sequence. While any binding is soloed, only the
+  /// soloed ones are previewed; solo never changes the compiled sequence. A locked binding cannot be edited in the
+  /// timeline.
+  bool m_bMuted = false;
+  bool m_bLocked = false;
+  bool m_bSolo = false;
+
+  /// The clip lanes that are soloed, as values from m_ClipLanes. Preview only, like m_bSolo.
+  plDynamicArray<plUInt8> m_SoloLanes;
+
+  /// The outliner folder the binding is shown in; empty for none. Editorial only.
+  plString m_sFolder;
 };
 
 /// \brief Value in a ClipLanes list that stands for the Events lane rather than a clip kind.
@@ -163,11 +215,18 @@ public:
   plString m_sCameraObjectPath; ///< Named-object search path of the camera object.
   plUInt64 m_uiStartTick = 0;
 
-  /// How far this shot extends. A cut stays the active camera until the next one starts regardless,
-  /// so this only decides the tail: drag it past the next cut's start and the overlap is the blend.
-  /// Authoring a crossfade by overlapping two shots is how a timeline should express it - a blend
-  /// length typed into a field is the same information with the shape hidden.
+  /// How far this shot's block is drawn. A cut stays the active camera until the next one starts regardless.
   plUInt64 m_uiDurationTicks = 2 * plSequenceTicksPerSecond;
+
+  // Version 2: how this cut takes over from the one before it. Sequences from 0.6.0 that overlapped two shots load
+  // with a camera blend over the overlap (see the plSequenceData version 3 patch).
+
+  plEnum<plSequenceTransitionType> m_Transition;
+  plUInt64 m_uiTransitionTicks = plSequenceTicksPerSecond / 2; ///< ignored by a cut
+  plEnum<plSequenceBlendCurve> m_TransitionEase;
+  plEnum<plSequenceTransitionDirection> m_TransitionDirection;
+  plColor m_TransitionColor = plColor::Black; ///< a dip's colour
+  float m_fTransitionSoftness = 0.1f;          ///< a wipe's soft edge, as a fraction of the screen
 };
 
 /// \brief A named time anchor on the ruler.
@@ -211,6 +270,9 @@ public:
   /// list; see plSequenceBinding::m_ClipLanes.
   plDynamicArray<plUInt8> m_ClipLanes;
 
+  /// The sequence-level clip lanes that are soloed. Preview only; see plSequenceBinding::m_SoloLanes.
+  plDynamicArray<plUInt8> m_SoloLanes;
+
   /// Named time anchors on the ruler. Editorial only, like the clip lanes.
   plDynamicArray<plSequenceMarker*> m_Markers;
 
@@ -221,6 +283,28 @@ public:
   plUInt64 m_uiGameplayBlendInTicks = 0;
   plUInt64 m_uiGameplayBlendOutTicks = 0;
   plEnum<plSequenceBlendCurve> m_GameplayBlendCurve;
+
+  /// Fade, time dilation and console variable tracks: curves that belong to the sequence rather than to an object.
+  plDynamicArray<plSequenceTrack*> m_GlobalTracks;
+
+  /// The part of the sequence the editor plays and loops. An end of zero means the end of the sequence.
+  /// Editorial only: the runtime player takes its range from PlayRange.
+  plUInt64 m_uiRangeStartTicks = 0;
+  plUInt64 m_uiRangeEndTicks = 0;
+};
+
+/// \brief One finding of the sequence validator.
+struct plSequenceIssue
+{
+  enum class Severity : plUInt8
+  {
+    Error,   ///< this part of the sequence will not work at runtime
+    Warning, ///< works, but probably not as meant
+  };
+
+  Severity m_Severity = Severity::Warning;
+  plString m_sText;
+  plUuid m_Object; ///< the binding, track, clip or cut it is about; invalid for the sequence itself
 };
 
 class plSequenceAssetDocument;
@@ -466,6 +550,13 @@ public:
   /// thumbnail inside an overlap shows the crossfade rather than the incoming camera outright.
   bool GetCutCameraAtTick(plInt64 iAtTick, plTransform& out_transform, float& out_fFov) const;
 
+  /// \brief The camera cuts as the runtime gets them, in time order, with their transitions. \a out_pSources, when
+  /// given, gets the cut each entry came from.
+  static void CompileCameraCuts(const plSequenceData* pData, plDynamicArray<plSequenceCameraCutDesc>& out_cuts, plDynamicArray<const plSequenceCameraCut*>* out_pSources = nullptr);
+
+  /// \brief The context object of one cut's camera, nullptr when its path does not resolve.
+  const plDocumentObject* ResolveCutCameraObject(const plDocumentObject* pCutObj) const;
+
   /// \brief World transform and FOV of one cut's camera, composed from the mirrored context.
   bool ResolveCutCamera(const plDocumentObject* pCutObj, plTransform& out_transform, float& out_fFov, plStringBuilder& out_sWhyNot) const;
 
@@ -483,6 +574,80 @@ public:
   {
     return plManipulatorSearchStrategy::ChildrenOfSelectedObject;
   }
+
+  // ---- sequence-level tracks ----------------------------------------------------
+  /// \brief Adds a fade, time dilation or console variable track. \a szName is the console variable's name.
+  /// The track starts with one key at the playhead holding the neutral value (no fade, normal speed).
+  plUuid AddGlobalTrack(plSequenceGlobalTrackKind::Enum kind, const char* szName);
+
+  /// \brief Whether the sequence already has a track of this kind. Console variable tracks are told apart by name.
+  bool HasGlobalTrack(plSequenceGlobalTrackKind::Enum kind, plStringView sName = {}) const;
+
+  // ---- clip editing (each one undo step) ---------------------------------------
+  /// \brief Cuts a clip in two at \a uiTick. The second half starts where the first now ends and, for animation and
+  /// shot clips, carries on from the same point of what it plays. Returns the second half, or an invalid guid when
+  /// the tick is not inside the clip.
+  plUuid SplitClip(const plUuid& clipGuid, plUInt64 uiTick);
+
+  /// \brief Adds a copy of a clip right after it, on the same lane.
+  plUuid DuplicateClip(const plUuid& clipGuid);
+
+  /// \brief Removes a clip and moves every later clip of the same lane earlier by its length.
+  void RippleDeleteClip(const plUuid& clipGuid);
+
+  /// \brief Remembers a clip for PasteClip. The copy survives the clip being deleted.
+  void CopyClip(const plUuid& clipGuid);
+  bool CanPasteClip() const { return m_ClipClipboard.m_pType != nullptr; }
+
+  /// \brief Adds the copied clip to \a ownerGuid (a binding, or the sequence's own object) starting at \a uiTick.
+  plUuid PasteClip(const plUuid& ownerGuid, plUInt64 uiTick);
+
+  // ---- mute, lock, solo, folders -----------------------------------------------
+  /// \brief Sets the Muted, Locked or Solo flag of a binding, track or clip, undoable.
+  void SetRowFlag(const plUuid& objectGuid, const char* szFlag, bool bValue);
+  bool GetRowFlag(const plUuid& objectGuid, const char* szFlag) const;
+
+  /// \brief Whether any row of the sequence is soloed: a binding, a track, or a clip lane.
+  bool IsAnythingSoloed() const;
+
+  /// \brief Whether a track drives the preview: neither it nor its binding is muted, and while anything is soloed,
+  /// it or its binding is. \a pBinding is null for a sequence-level track.
+  bool IsTrackPreviewed(const plSequenceBinding* pBinding, const plSequenceTrack* pTrack) const;
+
+  /// \brief Whether a clip plays in the preview, by the same rule as IsTrackPreviewed. A clip's lane is soloed
+  /// through its owner's SoloLanes. \a pBinding is null for a sequence-level clip.
+  bool IsClipPreviewed(const plSequenceBinding* pBinding, const plSequenceClip* pClip) const;
+
+  /// \brief Solos or unsolos one clip lane of a binding or of the sequence itself, undoable.
+  void SetLaneSolo(const plUuid& ownerGuid, plUInt8 uiLaneKind, bool bSolo);
+  bool IsLaneSoloed(const plUuid& ownerGuid, plUInt8 uiLaneKind) const;
+
+  /// \brief Whether the object, or the binding it belongs to, is locked against timeline edits.
+  bool IsLocked(const plUuid& objectGuid) const;
+
+  /// \brief Moves a binding into an outliner folder; an empty name takes it out.
+  void SetBindingFolder(const plUuid& bindingGuid, plStringView sFolder);
+
+  // ---- playback range ------------------------------------------------------------
+  /// \brief The part of the sequence the editor plays. Undoable. An end of zero plays to the end of the sequence.
+  void SetPlaybackRange(plUInt64 uiStartTick, plUInt64 uiEndTick);
+  plUInt64 GetRangeStartTick() const;
+  plUInt64 GetRangeEndTick() const; ///< never zero: the sequence's end when no range end is set
+  bool HasPlaybackRange() const;
+
+  // ---- navigation ------------------------------------------------------------------
+  /// \brief The nearest key, clip edge, cut or marker after (or before) \a uiTick. When \a tracks is not empty only
+  /// those tracks' keys count. False when there is none in that direction.
+  bool FindNeighbourTick(plUInt64 uiTick, bool bForward, plArrayPtr<const plUuid> tracks, plUInt64& out_uiTick) const;
+
+  // ---- validation and compiling -----------------------------------------------------
+  /// \brief Checks the sequence for things that will not work or probably are not meant: bindings and cut cameras
+  /// that resolve to nothing, clips without a payload, clips that end after the sequence, lines too fast to read,
+  /// console variable tracks without a name, tracks without keys.
+  void Validate(plDynamicArray<plSequenceIssue>& out_issues) const;
+
+  /// \brief Fills the runtime descriptor from the document's data. Muted bindings, tracks and clips are left out.
+  static void BuildDescriptor(const plSequenceData& data, plSequenceResourceDescriptor& out_descriptor);
 
 protected:
   virtual plTransformStatus InternalTransformAsset(plStreamWriter& stream, plStringView sOutputTag, const plPlatformProfile* pAssetProfile,
@@ -565,4 +730,23 @@ private:
   plTime m_LastFrameTime;
 
   plString m_sLastSubtitlePreview; ///< what the engine process was last told to draw
+
+  /// Sends the engine process what the animation clips, activation clips and fade tracks evaluate to at the
+  /// playhead. Each is sent only when it changes.
+  void SendClipStatePreview();
+
+  plMap<plUuid, plString> m_LastAnimPreview;   ///< bound object -> the pose description last sent
+  plMap<plUuid, bool> m_LastActivationPreview; ///< bound object -> the active state last sent
+  plString m_sLastFadePreview;
+  plString m_sLastTransitionPreview; ///< the dissolve, wipe or push last sent, empty for none
+
+  /// A copied clip: its concrete type and every reflected value it had.
+  struct ClipClipboard
+  {
+    const plRTTI* m_pType = nullptr;
+    plHybridArray<plString, 16> m_Properties;
+    plHybridArray<plVariant, 16> m_Values;
+  };
+
+  ClipClipboard m_ClipClipboard;
 };

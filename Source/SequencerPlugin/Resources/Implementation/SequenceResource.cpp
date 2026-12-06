@@ -9,12 +9,35 @@ PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceClipKind, 1)
   PL_ENUM_CONSTANT(plSequenceClipKind::AnimationClip),
   PL_ENUM_CONSTANT(plSequenceClipKind::SubSequence),
   PL_ENUM_CONSTANT(plSequenceClipKind::DialogueLine),
+  PL_ENUM_CONSTANT(plSequenceClipKind::Activation),
+PL_END_STATIC_REFLECTED_ENUM;
+
+PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceGlobalTrackKind, 1)
+  PL_ENUM_CONSTANT(plSequenceGlobalTrackKind::Fade),
+  PL_ENUM_CONSTANT(plSequenceGlobalTrackKind::TimeDilation),
+  PL_ENUM_CONSTANT(plSequenceGlobalTrackKind::ConsoleVariable),
 PL_END_STATIC_REFLECTED_ENUM;
 
 PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceBlendCurve, 1)
   PL_ENUM_CONSTANT(plSequenceBlendCurve::Linear),
   PL_ENUM_CONSTANT(plSequenceBlendCurve::EaseInOut),
   PL_ENUM_CONSTANT(plSequenceBlendCurve::EaseOut),
+PL_END_STATIC_REFLECTED_ENUM;
+
+PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceTransitionType, 1)
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Cut),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::CameraBlend),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Dissolve),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::DipToColor),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Wipe),
+  PL_ENUM_CONSTANT(plSequenceTransitionType::Push),
+PL_END_STATIC_REFLECTED_ENUM;
+
+PL_BEGIN_STATIC_REFLECTED_ENUM(plSequenceTransitionDirection, 1)
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Left),
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Right),
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Up),
+  PL_ENUM_CONSTANT(plSequenceTransitionDirection::Down),
 PL_END_STATIC_REFLECTED_ENUM;
 
 PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plSequenceResource, 1, plRTTIDefaultAllocator<plSequenceResource>)
@@ -182,11 +205,28 @@ namespace
       inout_stream >> clip.m_sVoice;
     }
   }
+  void SaveClipExtras7(plStreamWriter& inout_stream, const plDynamicArray<plSequenceClipDesc>& clips)
+  {
+    for (const plSequenceClipDesc& clip : clips)
+    {
+      inout_stream << clip.m_bLoop;
+      inout_stream << clip.m_bHoldLastFrame;
+    }
+  }
+
+  void LoadClipExtras7(plStreamReader& inout_stream, plDynamicArray<plSequenceClipDesc>& inout_clips)
+  {
+    for (plSequenceClipDesc& clip : inout_clips)
+    {
+      inout_stream >> clip.m_bLoop;
+      inout_stream >> clip.m_bHoldLastFrame;
+    }
+  }
 } // namespace
 
 void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
 {
-  constexpr plUInt8 uiVersion = 6;
+  constexpr plUInt8 uiVersion = 8;
   inout_stream << uiVersion;
 
   inout_stream << m_uiFramesPerSecond;
@@ -197,6 +237,8 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
   // Version 5: camera cut blend-in.
   // Version 6: typed events (sequence and per binding) replace the event track, clip trim and
   // dialogue fields, gameplay camera blend. Appended after the version 5 data.
+  // Version 7: clip loop and hold, spawnable bindings, sequence-level tracks. Appended after the version 6 data.
+  // Version 8: camera cut transitions. Appended after the version 7 data.
   inout_stream << m_Bindings.GetCount();
   for (const plSequenceBindingDesc& binding : m_Bindings)
   {
@@ -260,6 +302,36 @@ void plSequenceResourceDescriptor::Save(plStreamWriter& inout_stream) const
   inout_stream << m_uiGameplayBlendInTicks;
   inout_stream << m_uiGameplayBlendOutTicks;
   inout_stream << m_GameplayBlendCurve;
+
+  // version 7
+  for (const plSequenceBindingDesc& binding : m_Bindings)
+  {
+    SaveClipExtras7(inout_stream, binding.m_Clips);
+    inout_stream << binding.m_sSpawnPrefab;
+    inout_stream << binding.m_vSpawnPosition;
+    inout_stream << binding.m_qSpawnRotation;
+  }
+
+  SaveClipExtras7(inout_stream, m_Clips);
+
+  inout_stream << m_GlobalTracks.GetCount();
+  for (const plSequenceGlobalTrackDesc& track : m_GlobalTracks)
+  {
+    inout_stream << track.m_Kind;
+    inout_stream << track.m_sName;
+    track.m_Curve.Save(inout_stream);
+    inout_stream << track.m_Color;
+  }
+
+  // version 8: camera cut transitions
+  for (const plSequenceCameraCutDesc& cut : m_CameraCuts)
+  {
+    inout_stream << cut.m_Transition;
+    inout_stream << cut.m_TransitionEase;
+    inout_stream << cut.m_TransitionDirection;
+    inout_stream << cut.m_TransitionColor;
+    inout_stream << cut.m_fTransitionSoftness;
+  }
 }
 
 plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
@@ -267,7 +339,7 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
   plUInt8 uiVersion = 0;
   inout_stream >> uiVersion;
 
-  if (uiVersion < 1 || uiVersion > 6)
+  if (uiVersion < 1 || uiVersion > 8)
   {
     plLog::Error("Unsupported plSequenceResourceDescriptor version {0}", uiVersion);
     return PL_FAILURE;
@@ -283,6 +355,7 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
   m_uiGameplayBlendInTicks = 0;
   m_uiGameplayBlendOutTicks = 0;
   m_GameplayBlendCurve = plSequenceBlendCurve::Default;
+  m_GlobalTracks.Clear();
 
   if (uiVersion >= 2)
   {
@@ -308,6 +381,10 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
         inout_stream >> track.m_Target;
         track.m_FloatCurve.Load(inout_stream);
         track.m_ColorGradient.Load(inout_stream);
+
+        // Evaluate reads the approximation, not the control points: without it every curve evaluates to nothing.
+        track.m_FloatCurve.SortControlPoints();
+        track.m_FloatCurve.CreateLinearApproximation();
       }
     }
 
@@ -378,6 +455,53 @@ plResult plSequenceResourceDescriptor::Load(plStreamReader& inout_stream)
     inout_stream >> m_uiGameplayBlendInTicks;
     inout_stream >> m_uiGameplayBlendOutTicks;
     inout_stream >> m_GameplayBlendCurve;
+  }
+
+  if (uiVersion >= 7)
+  {
+    for (plSequenceBindingDesc& binding : m_Bindings)
+    {
+      LoadClipExtras7(inout_stream, binding.m_Clips);
+      inout_stream >> binding.m_sSpawnPrefab;
+      inout_stream >> binding.m_vSpawnPosition;
+      inout_stream >> binding.m_qSpawnRotation;
+    }
+
+    LoadClipExtras7(inout_stream, m_Clips);
+
+    plUInt32 uiNumGlobalTracks = 0;
+    inout_stream >> uiNumGlobalTracks;
+    m_GlobalTracks.SetCount(uiNumGlobalTracks);
+
+    for (plSequenceGlobalTrackDesc& track : m_GlobalTracks)
+    {
+      inout_stream >> track.m_Kind;
+      inout_stream >> track.m_sName;
+      track.m_Curve.Load(inout_stream);
+      track.m_Curve.SortControlPoints();
+      track.m_Curve.CreateLinearApproximation();
+      inout_stream >> track.m_Color;
+    }
+  }
+
+  if (uiVersion >= 8)
+  {
+    for (plSequenceCameraCutDesc& cut : m_CameraCuts)
+    {
+      inout_stream >> cut.m_Transition;
+      inout_stream >> cut.m_TransitionEase;
+      inout_stream >> cut.m_TransitionDirection;
+      inout_stream >> cut.m_TransitionColor;
+      inout_stream >> cut.m_fTransitionSoftness;
+    }
+  }
+  else
+  {
+    // before transitions a blend length could only mean a camera blend, so nothing that exists changes
+    for (plSequenceCameraCutDesc& cut : m_CameraCuts)
+    {
+      cut.m_Transition = cut.m_uiBlendInTicks > 0 ? plSequenceTransitionType::CameraBlend : plSequenceTransitionType::Cut;
+    }
   }
 
   return PL_SUCCESS;

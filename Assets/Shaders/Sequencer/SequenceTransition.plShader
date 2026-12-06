@@ -1,0 +1,107 @@
+[PLATFORMS]
+ALL
+
+[PERMUTATIONS]
+
+[RENDERSTATE]
+
+BlendingEnabled0 = true
+DestBlend0 = Blend_InvSrcAlpha
+SourceBlend0 = Blend_One
+DestBlendAlpha0 = Blend_InvSrcAlpha
+SourceBlendAlpha0 = Blend_One
+DepthTest = false
+DepthWrite = false
+CullMode = CullMode_None
+
+[SHADER]
+
+struct PS_IN
+{
+  float4 Position : SV_Position;
+  float2 TexCoord0 : TEXCOORD0;
+};
+
+[VERTEXSHADER]
+
+typedef PS_IN VS_OUT;
+
+// one quad over the whole view, drawn as a strip of two triangles
+VS_OUT main(uint vertexID : SV_VertexID)
+{
+  VS_OUT RetVal;
+
+  float x = float(vertexID & 1);
+  float y = float(vertexID >> 1);
+
+  RetVal.TexCoord0 = float2(x, y);
+  RetVal.Position = float4(x * 2.0 - 1.0, 1.0 - y * 2.0, 0, 1);
+
+  return RetVal;
+}
+
+[PIXELSHADER]
+
+#include <Shaders/Sequencer/SequenceTransitionConstants.h>
+
+// Both pictures are the final, tonemapped views of their cameras. The incoming one is only bound for a push; every
+// other mode draws the outgoing picture over the view, which already shows the incoming camera.
+Texture2D OutgoingTexture;
+SamplerState OutgoingTexture_AutoSampler;
+Texture2D IncomingTexture;
+SamplerState IncomingTexture_AutoSampler;
+
+// How far along the direction of travel a point of the screen is, from the edge the incoming picture enters at.
+float DistanceFromEntry(float2 uv)
+{
+  if (Direction == 0)
+    return 1.0 - uv.x; // travels left, enters on the right
+  if (Direction == 1)
+    return uv.x;
+  if (Direction == 2)
+    return 1.0 - uv.y; // travels up, enters at the bottom
+  return uv.y;
+}
+
+// The direction of travel in texture space, where y points down.
+float2 TravelDirection()
+{
+  if (Direction == 0)
+    return float2(-1, 0);
+  if (Direction == 1)
+    return float2(1, 0);
+  if (Direction == 2)
+    return float2(0, -1);
+  return float2(0, 1);
+}
+
+float4 main(PS_IN Input) : SV_Target
+{
+  float2 uv = Input.TexCoord0.xy;
+
+  if (Mode == 2)
+  {
+    // push: both pictures move by the same amount, so the seam between them crosses the screen
+    float2 travel = TravelDirection() * Progress;
+    float2 outgoingUv = uv - travel;
+    float2 incomingUv = outgoingUv + TravelDirection();
+
+    bool bOutgoing = all(outgoingUv >= 0.0) && all(outgoingUv <= 1.0);
+    float3 color = bOutgoing ? OutgoingTexture.SampleLevel(OutgoingTexture_AutoSampler, outgoingUv, 0).rgb
+                             : IncomingTexture.SampleLevel(IncomingTexture_AutoSampler, saturate(incomingUv), 0).rgb;
+    return float4(color, 1.0);
+  }
+
+  float coverage = 1.0 - Progress; // dissolve
+
+  if (Mode == 1)
+  {
+    // wipe: the edge runs from the entry side to the far side, and its soft band moves with it
+    float softness = max(Softness, 0.0001);
+    float edge = Progress * (1.0 + softness);
+    coverage = smoothstep(edge - softness, edge, DistanceFromEntry(uv));
+  }
+
+  float3 outgoing = OutgoingTexture.SampleLevel(OutgoingTexture_AutoSampler, uv, 0).rgb;
+  return float4(outgoing * coverage, coverage);
+}

@@ -29,7 +29,7 @@ namespace
       };
 
       // sequence tracks first, in the order the outliner pins them to the top
-      add("Camera Cuts", "Shots by camera; overlaps blend, the lane's ends blend with gameplay", "Rendering", IconPath(Icon::Camera),
+      add("Camera Cuts", "Shots by camera, each with its transition in: cut, camera blend, dissolve, dip, wipe or push. The lane's ends blend with gameplay", "Rendering", IconPath(Icon::Camera),
         plSequenceTrackFamily::Sequence, plSequenceTrackLane::CameraCuts, -1, true);
       add("Dialogue", "Spoken lines with subtitles and an optional voice line", "UI", ":/TypeIcons/SequenceDialogue.svg",
         plSequenceTrackFamily::Both, plSequenceTrackLane::Clips, plSequenceClipKind::DialogueLine, true);
@@ -39,6 +39,12 @@ namespace
         plSequenceTrackFamily::Both, plSequenceTrackLane::Events, -1, true);
       add("Audio", "Audio triggers: music and stingers, or positioned sound on an object", "Audio", IconPath(Icon::Volume),
         plSequenceTrackFamily::Both, plSequenceTrackLane::Clips, plSequenceClipKind::AudioTrigger, true);
+      add("Fade", "A curve that fades the screen to a colour: 0 is clear, 1 fully covered", "Rendering", IconPath(Icon::Hidden),
+        plSequenceTrackFamily::Sequence, plSequenceTrackLane::Fade, -1, false);
+      add("Time Dilation", "A curve that sets the world's speed: 1 is normal, 0.5 half speed", "Utilities", IconPath(Icon::Curve),
+        plSequenceTrackFamily::Sequence, plSequenceTrackLane::TimeDilation, -1, true);
+      add("Console Variable", "A curve that drives a numeric console variable, restored when the sequence stops", "Scripting", IconPath(Icon::Source),
+        plSequenceTrackFamily::Sequence, plSequenceTrackLane::ConsoleVariable, -1, false);
 
       // object tracks
       add("Transform", "Position, rotation and scale", "Gameplay", IconPath(Icon::Move),
@@ -49,6 +55,8 @@ namespace
         plSequenceTrackFamily::Object, plSequenceTrackLane::Color, -1, false);
       add("Animation", "Animation clips played on the object", "Animation", ":/AssetIcons/Animation_Clip.svg",
         plSequenceTrackFamily::Object, plSequenceTrackLane::Clips, plSequenceClipKind::AnimationClip, true);
+      add("Activation", "Spans during which the object is active; outside them it is inactive", "Utilities", IconPath(Icon::Visible),
+        plSequenceTrackFamily::Object, plSequenceTrackLane::Clips, plSequenceClipKind::Activation, true);
     }
 
     return s_Types;

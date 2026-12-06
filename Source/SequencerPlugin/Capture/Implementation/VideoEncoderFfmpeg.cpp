@@ -25,7 +25,7 @@ plResult plVideoEncoderFfmpeg::Begin(const plVideoEncoderDesc& desc)
 
   // Said up front rather than discovered by watching a progress bar crawl: the gap between the two
   // AV1 encoders is roughly an order of magnitude, not a few percent.
-  if (desc.m_Codec == plVideoCodec::AV1 && ResolveEncoderName(plVideoCodec::AV1) == plStringView("libaom-av1"))
+  if (desc.m_Codec == plSequenceVideoCodec::AV1 && ResolveEncoderName(plSequenceVideoCodec::AV1) == plStringView("libaom-av1"))
   {
     plLog::Warning("Sequence render: this ffmpeg has no SVT-AV1, so AV1 encodes with libaom. That is correct but many times "
                    "slower; an ffmpeg build with libsvtav1 will finish far sooner.");
@@ -195,20 +195,20 @@ namespace
 
   /// CRF per codec and quality. The scales genuinely differ - 23 is ordinary for x264, poor for
   /// SVT-AV1 - so this cannot be one table of numbers.
-  plUInt32 GetCrf(plVideoCodec::Enum codec, plVideoQuality::Enum quality)
+  plUInt32 GetCrf(plSequenceVideoCodec::Enum codec, plVideoQuality::Enum quality)
   {
     switch (codec)
     {
-      case plVideoCodec::H264:
+      case plSequenceVideoCodec::H264:
         return quality == plVideoQuality::Draft ? 28 : quality == plVideoQuality::Review ? 23
                                                    : quality == plVideoQuality::Delivery ? 20
                                                                                          : 17;
-      case plVideoCodec::H265:
+      case plSequenceVideoCodec::H265:
         // x265 needs a few points more than x264 for the same perceived quality.
         return quality == plVideoQuality::Draft ? 32 : quality == plVideoQuality::Review ? 27
                                                    : quality == plVideoQuality::Delivery ? 23
                                                                                          : 19;
-      case plVideoCodec::AV1:
+      case plSequenceVideoCodec::AV1:
         // SVT-AV1's CRF runs 0-63, so the useful numbers sit much higher.
         return quality == plVideoQuality::Draft ? 48 : quality == plVideoQuality::Review ? 38
                                                    : quality == plVideoQuality::Delivery ? 30
@@ -238,17 +238,17 @@ namespace
   }
 } // namespace
 
-plStringView plVideoEncoderFfmpeg::ResolveEncoderName(plVideoCodec::Enum codec)
+plStringView plVideoEncoderFfmpeg::ResolveEncoderName(plSequenceVideoCodec::Enum codec)
 {
   switch (codec)
   {
-    case plVideoCodec::H264:
+    case plSequenceVideoCodec::H264:
       return HasEncoder("libx264") ? "libx264" : "";
 
-    case plVideoCodec::H265:
+    case plSequenceVideoCodec::H265:
       return HasEncoder("libx265") ? "libx265" : "";
 
-    case plVideoCodec::AV1:
+    case plSequenceVideoCodec::AV1:
       // SVT-AV1 first: libaom is reference-quality and roughly an order of magnitude slower, which
       // over a few thousand frames is the difference between minutes and overnight. Both are
       // offered, because a slow AV1 encode still beats no AV1 encode.
@@ -258,7 +258,7 @@ plStringView plVideoEncoderFfmpeg::ResolveEncoderName(plVideoCodec::Enum codec)
         return "libaom-av1";
       return "";
 
-    case plVideoCodec::ProRes:
+    case plSequenceVideoCodec::ProRes:
       if (HasEncoder("prores_ks"))
         return "prores_ks";
       if (HasEncoder("prores"))
@@ -276,7 +276,7 @@ void plVideoEncoderFfmpeg::AppendCodecArguments(plProcessOptions& ref_options, c
   ref_options.AddArgument("-c:v");
   ref_options.AddArgument(sEncoder.IsEmpty() ? plStringView("libx264") : sEncoder);
 
-  if (desc.m_Codec == plVideoCodec::ProRes)
+  if (desc.m_Codec == plSequenceVideoCodec::ProRes)
   {
     // ProRes has no CRF; the quality dial is the profile. 10-bit 4:2:2 throughout, which is the
     // point of using it at all.
@@ -321,7 +321,7 @@ void plVideoEncoderFfmpeg::AppendCodecArguments(plProcessOptions& ref_options, c
   ref_options.AddArgument("-pix_fmt");
   ref_options.AddArgument("yuv420p"); // what every player can actually decode
 
-  if (desc.m_Codec == plVideoCodec::H265)
+  if (desc.m_Codec == plSequenceVideoCodec::H265)
   {
     // Without hvc1, QuickTime and Safari refuse the file even though it is valid HEVC.
     ref_options.AddArgument("-tag:v");

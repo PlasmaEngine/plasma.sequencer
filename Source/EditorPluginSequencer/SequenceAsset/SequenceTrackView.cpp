@@ -1218,7 +1218,7 @@ void plSequenceTrackView::AddClips(plUInt32 uiLane, const plSequenceModel::FlatR
       sLabel.Append(sText.IsEmpty() ? plStringView("<no text>") : sText);
 
       const double fSeconds = ToSeconds(iDuration);
-      const double fCharsPerSecond = fSeconds > 0.0 ? static_cast<double>(plStringUtils::GetCharacterCount(sText.GetStartPointer(), sText.GetEndPointer())) / fSeconds : 0.0;
+      const double fCharsPerSecond = fSeconds > 0.0 ? static_cast<double>(plUnicodeUtils::CountUtf8Characters(sText.GetStartPointer(), sText.GetEndPointer())) / fSeconds : 0.0;
       if (fCharsPerSecond > plSequenceMaxReadingSpeed)
       {
         sLabel.PrependFormat("! {} cps  ", static_cast<plInt32>(plMath::Round(fCharsPerSecond)));

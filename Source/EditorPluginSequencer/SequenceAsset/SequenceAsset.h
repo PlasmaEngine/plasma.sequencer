@@ -678,7 +678,7 @@ private:
   {
     PL_ALWAYS_INLINE static plUInt32 Hash(const plPropertyReference& key)
     {
-      return plHashingUtils::xxHash32(&key.m_Object, sizeof(plUuid)) + plHashingUtils::xxHash32(&key.m_pProperty, sizeof(const plAbstractProperty*)) +
+      return plHashingUtils::FastHash32(&key.m_Object, sizeof(plUuid)) + plHashingUtils::FastHash32(&key.m_pProperty, sizeof(const plAbstractProperty*)) +
              (plUInt32)key.m_Index.ComputeHash();
     }
 

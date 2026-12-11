@@ -8,8 +8,7 @@ namespace
   /// Copies every plain value of one clip object onto another of the same type.
   void CopyClipValues(plObjectAccessorBase& ref_acc, const plDocumentObject* pSource, const plDocumentObject* pTarget)
   {
-    plDynamicArray<const plAbstractProperty*> properties;
-    pSource->GetType()->GetAllProperties(properties);
+    const auto properties = pSource->GetType()->GetAllProperties();
 
     for (const plAbstractProperty* pProp : properties)
     {
@@ -207,8 +206,7 @@ void plSequenceAssetDocument::CopyClip(const plUuid& clipGuid)
   m_ClipClipboard.m_Properties.Clear();
   m_ClipClipboard.m_Values.Clear();
 
-  plDynamicArray<const plAbstractProperty*> properties;
-  pClipObj->GetType()->GetAllProperties(properties);
+  const auto properties = pClipObj->GetType()->GetAllProperties();
 
   for (const plAbstractProperty* pProp : properties)
   {

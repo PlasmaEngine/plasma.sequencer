@@ -26,7 +26,7 @@ plCVarFloat cvar_SequencerTestValue("SequencerTest.Value", 3.0f, plCVarFlags::No
 //////////////////////////////////////////////////////////////////////////
 
 /// Records every sequence message that reaches its object.
-using plSequencerTestReceiverManager = plComponentManager<class plSequencerTestReceiver, plBlockStorageType::Compact>;
+using plSequencerTestReceiverManager = plComponentManager<class plSequencerTestReceiver>;
 
 class plSequencerTestReceiver : public plEventMessageHandlerComponent
 {
